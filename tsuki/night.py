@@ -40,6 +40,7 @@ KNOWN_KEYS = (
     "TSUKI_DREAM_AT",
     "TSUKI_IDLE_MINS",
     "TSUKI_DREAM_WINDOW_HOURS",
+    "TSUKI_DREAM_REPLY",
     "TSUKI_MODEL",
     "TSUKI_MODEL_DIR",
     "TSUKI_SLEEP_ARGS",
@@ -59,6 +60,7 @@ class Settings:
     dream_at: str = "00:00"                  # TSUKI_DREAM_AT  HH:MM or off
     idle_mins: float = 20.0                  # TSUKI_IDLE_MINS
     window_hours: float = 6.0                # TSUKI_DREAM_WINDOW_HOURS
+    dream_reply: str = ""                    # TSUKI_DREAM_REPLY  what chat clients are told during a dream ("" = built-in text)
     model: str = ""                          # TSUKI_MODEL
     model_dir: str = ""                      # TSUKI_MODEL_DIR
     extra_args: list[str] = field(default_factory=list)      # TSUKI_SLEEP_ARGS
@@ -153,6 +155,8 @@ def load_settings(explicit: str | os.PathLike[str] | None = None, environ: dict[
         s.idle_mins = float(v)
     if (v := get("TSUKI_DREAM_WINDOW_HOURS")) is not None:
         s.window_hours = float(v)
+    if (v := get("TSUKI_DREAM_REPLY")) is not None:
+        s.dream_reply = v
     if (v := get("TSUKI_MODEL")) is not None:
         s.model = v
     if (v := get("TSUKI_MODEL_DIR")) is not None:
@@ -349,7 +353,16 @@ class NightDreamer:
         print(f"[tsuki-proxy] Nightly dream {how} after {mins:.1f} min; log -> {log_path}", flush=True)
         return code
 
-    def _loop(self) -> None:
+    def _loop(self, dream_now: bool = False) -> None:
+        if dream_now:
+            # Counts as tonight's dream when it falls inside the dream window.
+            now = _dt.datetime.now()
+            try:
+                self.run_once(self.night_key(now) or now.strftime("%Y-%m-%dT%H:%M (dream-now)"))
+            except Exception as exc:
+                print(f"[tsuki-proxy] Dream (--dream-now) error: {exc!r}", flush=True)
+        if not self.enabled:
+            return
         while True:
             try:
                 key = self.due(_dt.datetime.now())
@@ -359,10 +372,11 @@ class NightDreamer:
                 print(f"[tsuki-proxy] Nightly dream timer error: {exc!r}", flush=True)
             time.sleep(self.poll_secs)
 
-    def start(self) -> None:
-        if not self.enabled or self._thread is not None:
+    def start(self, dream_now: bool = False) -> None:
+        """Starts the timer; `dream_now` first runs one dream right away, whatever the time."""
+        if (not self.enabled and not dream_now) or self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._loop, name="tsuki-night", daemon=True)
+        self._thread = threading.Thread(target=self._loop, args=(dream_now,), name="tsuki-night", daemon=True)
         self._thread.start()
 
 

@@ -52,7 +52,7 @@
 A dream runs in its own process and loads the model itself. `tsuki dream` and the nightly `tsuki sleep` fit that to the GPU they run on:
 
 1. **Room next to the server?** If the free VRAM holds the whole model (about `21 GiB`), the server keeps running and the dream runs beside it.
-2. **If not, the server makes way.** A SmallTide server on this machine is stopped, the dream runs alone on the GPU, and the server is started again with the command line it was running with. Chat is unavailable for those minutes (the proxy answers `503` with `Retry-After`); the nightly dream only starts once no request has arrived for 20 minutes.
+2. **If not, the server makes way.** A SmallTide server on this machine is stopped, the dream runs alone on the GPU, and the server is started again with the command line it was running with. Chat is unavailable for those minutes (the proxy answers chat requests with a short reply saying the model is dreaming); the nightly dream only starts once no request has arrived for `TSUKI_IDLE_MINS` minutes.
 3. **The dream sizes itself to the VRAM it gets.** Dense weights load as FP8 (`2.18 GiB` instead of `4.34 GiB`), and the experts that do not fit in VRAM are streamed from system RAM by SmallTide's TideLM pager. On Windows the plan follows the VRAM budget the OS reports, and the dream gives up VRAM-resident experts instead of spilling into shared memory when another program takes VRAM.
 
 | Complete dream, 12 sequences (14K context / 2.4K response tokens) | Limited to 15,000 MiB | Limited to 9,200 MiB |
@@ -274,6 +274,7 @@ All settings are `TSUKI_*` variables in `tsuki.env` in the Tsuki folder (the ins
 | `TSUKI_DREAM_AT` | `00:00` | Local time (`HH:MM`) from which the nightly dream may start. `off` turns it off. |
 | `TSUKI_IDLE_MINS` | `20` | Minutes without a request before the dream starts. |
 | `TSUKI_DREAM_WINDOW_HOURS` | `6` | How long after `TSUKI_DREAM_AT` the proxy keeps waiting for a quiet moment. After that the night is skipped. |
+| `TSUKI_DREAM_REPLY` | an English sentence | What chat clients are told while a dream runs. |
 | `TSUKI_MODEL` / `TSUKI_MODEL_DIR` | Qwen4-35B-A3B in `../smalltide/models/` | Model name on the server and model folder for the dream. |
 | `TSUKI_SLEEP_ARGS` | none | Extra options for the nightly `tsuki sleep`. |
 
@@ -286,8 +287,8 @@ TSUKI_DREAM_AT=02:30
 
 - **Order of precedence:** an environment variable of the same name wins over `tsuki.env`, and an option on the proxy's command line (`python -m tsuki proxy --help`) wins over both.
 - **The default is open to your local network.** With `0.0.0.0`, any machine that can reach this PC can use the model through the proxy, and those conversations are logged too. The proxy does not ask for a password: API keys only decide whose log a conversation goes into. Set `TSUKI_PROXY_LISTEN=127.0.0.1:8000` unless other machines are meant to connect.
-- **The proxy has to be running for the night to happen.** If it is not running at `TSUKI_DREAM_AT`, the dream starts when the proxy comes up within the window, or not at all that night. A dream that fails is not started again the same night; `.\run-tonight.cmd` runs one by hand.
-- **While a dream has the model server stopped** (GPUs that cannot hold both), the proxy answers `503` with `Retry-After: 60` and the reason. `http://127.0.0.1:8000/tsuki/stats` shows whether a dream is running and when the last one ran.
+- **The proxy has to be running for the night to happen.** If it is not running at `TSUKI_DREAM_AT`, the dream starts when the proxy comes up within the window, or not at all that night. A dream that fails is not started again the same night. `tsuki-proxy.cmd --dream-now` (`./tsuki-proxy.sh --dream-now`) starts the proxy and a dream right away, whatever the time and traffic; `.\run-tonight.cmd` runs one without the proxy.
+- **While a dream runs,** the proxy does not pass chat requests on: it answers each one at once with an ordinary reply (`200`, streamed when the request asks for a stream) whose text is `TSUKI_DREAM_REPLY`, and the header `X-Tsuki-Dreaming: 1`. These replies are not logged. Other requests are passed on; if the model server is stopped for the dream they get `503` with `Retry-After: 60`. A client that checks in on a timer counts as traffic: set `TSUKI_IDLE_MINS` below its interval, or the dream never finds a quiet moment. `http://127.0.0.1:8000/tsuki/stats` shows whether a dream is running and when the last one ran.
 - **Upgrading from an earlier install:** the nightly job that earlier versions registered (Windows task `TsukiNightlyDream`, or the tagged `crontab` line on Linux) is removed when the proxy starts, so the dream does not run twice. With `TSUKI_DREAM_AT=off` the proxy leaves it alone.
 - The proxy is the one part of Tsuki that runs on Python (`python -m tsuki proxy`, standard library only): Python 3.11 or newer has to be on `PATH`.
 

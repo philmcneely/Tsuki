@@ -42,6 +42,12 @@ LOGGED_PATHS = frozenset({
     "/completions",
 })
 
+# What a chat client is told while the nightly dream runs (TSUKI_DREAM_REPLY replaces it).
+DEFAULT_DREAM_REPLY = (
+    "I'm dreaming right now: Tsuki is running its nightly learning, and I can't answer until it "
+    "ends. Please try again in a little while."
+)
+
 PLACEHOLDER_KEYS = frozenset({
     "",
     "none",
@@ -144,6 +150,7 @@ class ProxyState:
     last_activity: float = field(default_factory=time.time)
     dreaming: bool = False
     night: dict[str, Any] = field(default_factory=dict)
+    dream_reply: str = DEFAULT_DREAM_REPLY
     recent_prompts: dict[tuple[str, str], tuple[float, str]] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=lambda: {
         "started_at": _now_utc_iso(),
@@ -496,6 +503,51 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(data)
             self.wfile.flush()
 
+        def _send_dreaming_reply(self, clean_path: str, req_json: dict[str, Any] | None) -> None:
+            text = state.dream_reply
+            chat = clean_path.endswith("chat/completions")
+            model = str((req_json or {}).get("model") or "tsuki")
+            base = {
+                "id": f"tsuki-dream-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion" if chat else "text_completion",
+                "created": int(time.time()),
+                "model": model,
+            }
+            if req_json and req_json.get("stream"):
+                first = {"index": 0, "finish_reason": None}
+                last = {"index": 0, "finish_reason": "stop"}
+                if chat:
+                    first["delta"] = {"role": "assistant", "content": text}
+                    last["delta"] = {}
+                else:
+                    first["text"] = text
+                    last["text"] = ""
+                obj_name = "chat.completion.chunk" if chat else "text_completion"
+                events = [{**base, "object": obj_name, "choices": [c]} for c in (first, last)]
+                payload = "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events) + "data: [DONE]\n\n"
+                ctype = "text/event-stream; charset=utf-8"
+            else:
+                choice: dict[str, Any] = {"index": 0, "finish_reason": "stop"}
+                if chat:
+                    choice["message"] = {"role": "assistant", "content": text}
+                else:
+                    choice["text"] = text
+                usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                payload = json.dumps({**base, "choices": [choice], "usage": usage}, ensure_ascii=False)
+                ctype = "application/json; charset=utf-8"
+            data = payload.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Tsuki-Dreaming", "1")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+                self.wfile.flush()
+            except OSError:
+                pass
+
         def _proxy(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             clean_path = parsed.path
@@ -518,7 +570,13 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 except Exception:
                     req_json = None
 
-            client_ip = self.client_address[0] if self.client_address else "unknown"
+            if is_chat_path and state.dreaming:
+                # The model server is busy with the dream or stopped for it: the client gets a
+                # normal answer saying so, at once. It is not logged: the model did not write it.
+                self._send_dreaming_reply(clean_path, req_json)
+                return
+
+            client_ip =self.client_address[0] if self.client_address else "unknown"
             user_id, user_source = state.resolve_user(self.headers, req_json, client_ip)
             should_log = is_chat_path and state.should_log_user(user_id)
             if is_chat_path and not should_log:
@@ -781,8 +839,12 @@ def serve_proxy(
     log_users: list[str] | None = None,
     ignore_users: list[str] | None = None,
     settings: Any = None,
+    dream_now: bool = False,
 ) -> None:
-    """`settings` (a `tsuki.night.Settings`) turns on the nightly dream timer."""
+    """`settings` (a `tsuki.night.Settings`) turns on the nightly dream timer.
+
+    `dream_now` starts one dream as soon as the proxy is up, whatever the time and traffic.
+    """
     if ":" in listen:
         host, port_s = listen.rsplit(":", 1)
         port = int(port_s)
@@ -800,6 +862,8 @@ def serve_proxy(
         log_users=allow_set,
         ignore_users=ignore_set,
     )
+    if settings is not None and getattr(settings, "dream_reply", ""):
+        state.dream_reply = settings.dream_reply
     dreamer = None
     if settings is not None:
         from .night import NightDreamer, remove_legacy_schedule
@@ -823,7 +887,9 @@ def serve_proxy(
             note = remove_legacy_schedule()
             if note:
                 print(note, flush=True)
-            dreamer.start()
+        if dream_now:
+            print("[tsuki-proxy] Starting a dream now (--dream-now).", flush=True)
+        dreamer.start(dream_now=dream_now)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

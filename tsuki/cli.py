@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> None:
     p_proxy.add_argument("--ignore-users", action="append", default=[], help="Never log these users (TSUKI_IGNORE_USERS; comma-separated or repeatable)")
     p_proxy.add_argument("--dream-at", default=None, help="Start of the nightly dream, HH:MM local time, or off (TSUKI_DREAM_AT, default 00:00)")
     p_proxy.add_argument("--idle-mins", type=float, default=None, help="Minutes without a request before the dream starts (TSUKI_IDLE_MINS, default 20)")
+    p_proxy.add_argument("--dream-now", action="store_true", help="Start one dream right away, whatever the time and traffic, then keep the nightly timer")
 
     p_logs = sub.add_parser("logs", help="Summarize captured daytime waking logs")
     p_logs.add_argument("--log-dir", default="data/waking_logs", help="Directory containing JSONL waking logs")
@@ -156,6 +157,7 @@ def main(argv: list[str] | None = None) -> None:
             log_users=(st.log_users + _parse_csv(args.log_users)) or None,
             ignore_users=st.ignore_users + _parse_csv(args.ignore_users),
             settings=st,
+            dream_now=args.dream_now,
         )
     elif args.cmd == "logs":
         cmd_logs(Path(args.log_dir), user=args.user)

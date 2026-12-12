@@ -388,7 +388,7 @@ fn build_episode_summary(ep: &Value, known: &str) -> String {
 }
 
 /// The instructions for turning one episode into a lesson.
-const DISTILL_SYSTEM_PROMPT: &str = r#"You review one turn of an AI assistant's real work and decide what it should do next time. Your lesson will be shown to the assistant when the same situation comes up, and trained into it overnight. A wrong or vague lesson does harm, and a missing lesson costs little, so write one only when the evidence supports it.
+const DISTILL_SYSTEM_PROMPT: &str = r#"You review one turn of an AI assistant's real work and decide what it should do next time. Your lesson is never shown to the assistant while it works. Overnight a copy of the assistant reads the lesson and answers situations like this one again, and the assistant is trained toward those answers, so that it acts on the lesson without seeing it. A wrong or vague lesson trains in the wrong behaviour, and a missing lesson costs little, so write one only when the evidence supports it.
 
 You are given the user's request, the steps since the request, THIS_TURN (the action to judge), and what happened next. An automatic scan has labelled the episode. The label is a guess from the tool results and can be wrong.
 
@@ -896,8 +896,9 @@ pub fn run_self_distill(
     Ok((enriched, stats))
 }
 
-/// Writes a compact (`<= 3000` chars) Quick Dream prompt sheet (`skills/QUICK_DREAM_PROMPT.md`)
-/// that an agent or waking proxy can inject immediately while Deep Dream bakes the skills into weights.
+/// Writes a compact (`<= 3000` chars) list of the lessons (`skills/QUICK_DREAM_PROMPT.md`) for a
+/// person to read. Nothing adds it to the prompt of live requests: the proxy only records, and
+/// lessons reach the model only through the dream.
 pub fn write_quick_dream_prompt(
     skills_dir: &Path,
     skills: &BTreeMap<String, DistilledSkill>,

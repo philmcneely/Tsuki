@@ -254,7 +254,8 @@ use scheduler::{
     uninstall_windows_schedule, waking_idle_minutes, ScheduleInstallArgs,
 };
 use self_distill::{
-    print_skills_status, run_consolidate_skills, update_replay_pool, SelfDistillConfig,
+    archive_distilled, print_skills_status, run_consolidate_skills, update_replay_pool,
+    SelfDistillConfig, DISTILLED_ARCHIVE_KEEP_DAYS,
 };
 use std::path::PathBuf;
 use store::{
@@ -792,6 +793,25 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             task_files.push(distill_args.out_jsonl.clone());
             let rep_n = update_replay_pool(&distill_args.out_jsonl, &replay_path, 32)?;
             println!("[tsuki-sleep] Updated experience replay pool ({rep_n} verified episodes)");
+            if !dry_run {
+                // Keep the night's episodes past tomorrow's overwrite, for at most two months.
+                let (stamp, _) = store::utc_now_strings();
+                let archive_dir = PathBuf::from("data/distilled_archive");
+                match archive_distilled(
+                    &distill_args.out_jsonl,
+                    &archive_dir,
+                    &stamp[..10],
+                    DISTILLED_ARCHIVE_KEEP_DAYS,
+                ) {
+                    Ok((added, removed)) => println!(
+                        "[tsuki-sleep] Archived {added} distilled episodes in {} ({removed} day files past {} days deleted)",
+                        archive_dir.display(),
+                        DISTILLED_ARCHIVE_KEEP_DAYS
+                    ),
+                    // The night goes on without the archive.
+                    Err(e) => eprintln!("[tsuki-sleep] WARNING: could not archive distilled episodes: {e}"),
+                }
+            }
         }
         if consolidate_skills && distill_args.self_distill {
             let _ = run_consolidate_skills(&distill_args.self_distill_cfg, 12);

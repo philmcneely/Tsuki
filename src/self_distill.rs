@@ -1191,6 +1191,90 @@ pub fn update_replay_pool(
     Ok(by_id.len())
 }
 
+/// Days the distilled-episode archive keeps (about two months).
+pub const DISTILLED_ARCHIVE_KEEP_DAYS: i64 = 60;
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// `YYYY-MM-DD` -> days since 1970-01-01, or `None` for anything else.
+fn parse_day(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// Keeps tonight's distilled episodes in `archive_dir/<today>.jsonl` (`today` is `YYYY-MM-DD`), so
+/// they outlive the next night's overwrite of `distilled_jsonl` and can be dreamed again later
+/// (a better dream, a new base model). A second sleep on the same day adds only episodes whose
+/// `id` the day's file does not hold yet. Day files older than `keep_days` are deleted: an episode
+/// carries an excerpt of the conversation, so it is not kept for good.
+/// Returns (episodes added, day files deleted).
+pub fn archive_distilled(
+    distilled_jsonl: &Path,
+    archive_dir: &Path,
+    today: &str,
+    keep_days: i64,
+) -> Result<(usize, usize), Box<dyn std::error::Error>> {
+    let today_n = parse_day(today).ok_or_else(|| format!("not a YYYY-MM-DD date: {today}"))?;
+    fs::create_dir_all(archive_dir)?;
+    let day_path = archive_dir.join(format!("{today}.jsonl"));
+
+    // An episode without an id is told apart by its whole line.
+    let key = |line: &str| -> String {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(|s| format!("id:{s}")))
+            .unwrap_or_else(|| format!("line:{line}"))
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Ok(f) = File::open(&day_path) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if !line.trim().is_empty() {
+                seen.insert(key(&line));
+            }
+        }
+    }
+    let mut added = 0usize;
+    if let Ok(f) = File::open(distilled_jsonl) {
+        let mut w = BufWriter::new(fs::OpenOptions::new().create(true).append(true).open(&day_path)?);
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if line.trim().is_empty() || !seen.insert(key(&line)) {
+                continue;
+            }
+            writeln!(w, "{line}")?;
+            added += 1;
+        }
+        w.flush()?;
+    }
+
+    let mut removed = 0usize;
+    for entry in fs::read_dir(archive_dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(day) = name.strip_suffix(".jsonl").and_then(parse_day) else { continue };
+        if today_n - day > keep_days && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok((added, removed))
+}
+
 pub fn print_skills_status(skills_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let jsonl_path = skills_dir.join("distilled_skills.jsonl");
     let map = load_existing_skills(&jsonl_path);
@@ -1307,5 +1391,40 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "- When c_corrected applies: Do the c_corrected thing.");
         assert!(lines[1].contains("b_recovered") && lines[2].contains("a_failure_only"));
+    }
+
+    #[test]
+    fn the_archive_keeps_each_episode_once_and_drops_days_past_the_limit() {
+        assert_eq!(parse_day("1970-01-01"), Some(0));
+        assert_eq!(parse_day("2026-03-01").unwrap() - parse_day("2026-02-28").unwrap(), 1);
+        assert_eq!(parse_day("2024-03-01").unwrap() - parse_day("2024-02-28").unwrap(), 2);
+        assert_eq!(parse_day("notes.txt"), None);
+
+        let dir = std::env::temp_dir().join(format!("tsuki_archive_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let arch = dir.join("archive");
+        fs::create_dir_all(&arch).unwrap();
+        let tonight = dir.join("distilled.jsonl");
+        fs::write(&tonight, "{\"id\":\"a\",\"x\":1}\n{\"id\":\"b\",\"x\":2}\n\n").unwrap();
+        // 61 days before 2026-12-12 goes, 60 days before stays, a file that is not a day stays.
+        fs::write(arch.join("2026-10-12.jsonl"), "{}\n").unwrap();
+        fs::write(arch.join("2026-10-13.jsonl"), "{}\n").unwrap();
+        fs::write(arch.join("README.txt"), "keep").unwrap();
+
+        assert_eq!(archive_distilled(&tonight, &arch, "2026-12-12", 60).unwrap(), (2, 1));
+        // A second sleep the same day: "a" is already there, "c" is new.
+        fs::write(&tonight, "{\"id\":\"a\",\"x\":1}\n{\"id\":\"c\",\"x\":3}\n").unwrap();
+        assert_eq!(archive_distilled(&tonight, &arch, "2026-12-12", 60).unwrap(), (1, 0));
+
+        let day = fs::read_to_string(arch.join("2026-12-12.jsonl")).unwrap();
+        let ids: Vec<String> = day
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert!(!arch.join("2026-10-12.jsonl").exists());
+        assert!(arch.join("2026-10-13.jsonl").exists() && arch.join("README.txt").exists());
+        assert!(archive_distilled(&tonight, &arch, "12/12/2026", 60).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

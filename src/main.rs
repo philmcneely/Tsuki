@@ -447,6 +447,8 @@ fn default_dream_args() -> DreamArgs {
         night1_tasks_jsonl: PathBuf::from("tasks/night1_hard_coding_tool.jsonl"),
         out_overlay: PathBuf::from("overlays/tsuki_rust_full48_night1/overlay.safetensors"),
         init_overlay: None,
+        canary_ref_base: false,
+        max_live_can_kl: 0.0,
         rank: 16,
         max_stacked_rank: 128,
         r0: 64,
@@ -510,6 +512,9 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --max-stacked-rank <N>  Cumulative rank cap across nights via SVD (default: 128 = <=64MB, 0=uncapped)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
+                       --canary-ref-base       (Qwen4, with --init-overlay) canary references from the base weights, so\n  \
+                                               the KL ceiling bounds the total drift from the base\n  \
+                       --max-live-can-kl <F>   (Qwen4) also reject a step whose live-route canary KL exceeds F (default: 0 = off)\n  \
                        --coda-only             Update only Coda L18..L23 (default: all 24 physical layers)\n  \
                        --routes <MODE>         auto|frozen|live: replay the reference Top-8 expert sets in\n  \
                                                probes + KL guard (auto = frozen unless --coda-only)\n  \
@@ -568,6 +573,8 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--tasks" => args.night1_tasks_jsonl = PathBuf::from(next_arg(raw, &mut i, k)),
             "--out-overlay" | "--out" => args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--canary-ref-base" => args.canary_ref_base = true,
+            "--max-live-can-kl" => args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--rank" => args.rank = next_arg(raw, &mut i, k).parse()?,
             "--max-stacked-rank" => args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--r0" => args.r0 = next_arg(raw, &mut i, k).parse()?,

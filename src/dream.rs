@@ -57,6 +57,14 @@ pub struct DreamArgs {
     pub night1_tasks_jsonl: PathBuf,
     pub out_overlay: PathBuf,
     pub init_overlay: Option<PathBuf>,
+    /// With `init_overlay` (Qwen4, standalone BF16): take the canary reference answers from the base
+    /// weights instead of the overlaid ones, so the canary KL limit bounds the total drift from the
+    /// base over all nights or steps, not only tonight's step.
+    pub canary_ref_base: bool,
+    /// Qwen4, frozen-route line search: also measure each tau's canary KL with live routes and
+    /// reject a tau whose live full-token KL exceeds this. `0` = off (the frozen-route KL alone
+    /// decides, which can read ~30x below the live drift).
+    pub max_live_can_kl: f32,
     pub rank: usize,
     /// Cumulative rank cap when stacking across nights (`64` => `<= ~32 MB`, `0` = uncapped).
     pub max_stacked_rank: usize,

@@ -1060,6 +1060,17 @@ fn run_dream_qwen4_core(
         None
     };
 
+    // `--canary-ref-base`: keep the base and the overlaid copy of every target the earlier overlay
+    // touched, so Phase 0 can measure the canary references on the base weights and then put the
+    // overlaid weights back.
+    let ref_base = args.canary_ref_base && init_ov.is_some() && patch_gpu;
+    if args.canary_ref_base && init_ov.is_some() && !patch_gpu {
+        eprintln!(
+            "[qwen4-dream] WARNING: --canary-ref-base needs the standalone BF16 engine; the canary references come from the overlaid weights."
+        );
+    }
+    let mut ref_swaps = Vec::new(); // (layer, role, base weights, overlaid weights)
+
     for l in 0..n_layers {
         let lp = format!("model.language_model.layers.{l}");
         mlp_hc_norms.push(load_tensor_f32(&mut st, &format!("{lp}.mlp_hyper_connection.hc_norm.weight"))?);
@@ -1083,7 +1094,11 @@ fn run_dream_qwen4_core(
                     a: a.clone(),
                     b: b.clone(),
                 };
+                let base_w = ref_base.then(|| attn_bf16.clone());
                 attn_bf16 = apply_lowrank_to_bf16(&attn_bf16, &ad, 1.0);
+                if let Some(bw) = base_w {
+                    ref_swaps.push((l, QWEN4_ROLE_ATTN_OUT, bw, attn_bf16.clone()));
+                }
                 if patch_gpu {
                     engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_OUT, &attn_bf16)?;
                 }
@@ -1099,7 +1114,11 @@ fn run_dream_qwen4_core(
                     a: a.clone(),
                     b: b.clone(),
                 };
+                let base_w = ref_base.then(|| sh_bf16.clone());
                 sh_bf16 = apply_lowrank_to_bf16(&sh_bf16, &ad, 1.0);
+                if let Some(bw) = base_w {
+                    ref_swaps.push((l, QWEN4_ROLE_SHARED_DOWN, bw, sh_bf16.clone()));
+                }
                 if patch_gpu {
                     engine.patch_layer_bf16(l, QWEN4_ROLE_SHARED_DOWN, &sh_bf16)?;
                 }
@@ -1126,7 +1145,11 @@ fn run_dream_qwen4_core(
                         a: a.clone(),
                         b: b.clone(),
                     };
+                    let base_w = ref_base.then(|| v_bf16.clone());
                     v_bf16 = apply_lowrank_to_bf16(&v_bf16, &ad, 1.0);
+                    if let Some(bw) = base_w {
+                        ref_swaps.push((l, QWEN4_ROLE_ATTN_VALUE, bw, v_bf16.clone()));
+                    }
                     if patch_gpu {
                     engine.patch_layer_bf16(l, QWEN4_ROLE_ATTN_VALUE, &v_bf16)?;
                 }
@@ -1648,6 +1671,42 @@ fn run_dream_qwen4_core(
     // PHASE 0: On-GPU Canary U0 Null-Space Sketch + Baseline Canary Logps/Routes
     // =========================================================================
     let t_p0 = Instant::now();
+    // `--canary-ref-base`: references (logps, top-64, routes) from the base weights; the null space
+    // below still comes from the overlaid weights, where tonight's update is applied.
+    if ref_base {
+        for (l, role, base_w, _) in &ref_swaps {
+            engine.patch_layer_bf16(*l, *role, base_w)?;
+        }
+        for can in &mut canaries {
+            let mut rtr = Qwen4RouteTrace::new(n_layers, can.ids.len());
+            let cap = vram_aware(engine).prefill_for_dream(
+                &can.ids,
+                can.p_len - 1,
+                can.ids.len() - 1,
+                false,
+                None,
+                None,
+                Some(&mut rtr),
+                None,
+                None,
+                Some(eval_chunk),
+            )?;
+            let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, &can.ids[can.p_len..], true)?;
+            can.base_logps = uout.logps;
+            can.base_top_ids = uout.top_ids;
+            can.base_top_probs = uout.top_probs;
+            can.base_route = Some(rtr);
+        }
+        for (l, role, _, overlaid_w) in &ref_swaps {
+            engine.patch_layer_bf16(*l, *role, overlaid_w)?;
+        }
+        eprintln!(
+            "[Phase 0] Canary references taken from the base weights ({} targets swapped) in {:.2}s",
+            ref_swaps.len(),
+            t_p0.elapsed().as_secs_f64()
+        );
+    }
+    drop(ref_swaps);
     ctx.op = Qwen4StreamOp::Phase0U0Sketch;
     for can in &mut canaries {
         let nr = can.ids.len() - can.p_len;
@@ -1671,12 +1730,14 @@ fn run_dream_qwen4_core(
             Some(&mut ctx),
             Some(eval_chunk),
         )?;
-        let targets_tok = &can.ids[can.p_len..];
-        let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, targets_tok, true)?;
-        can.base_logps = uout.logps;
-        can.base_top_ids = uout.top_ids;
-        can.base_top_probs = uout.top_probs;
-        can.base_route = Some(rtr);
+        if !ref_base {
+            let targets_tok = &can.ids[can.p_len..];
+            let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, targets_tok, true)?;
+            can.base_logps = uout.logps;
+            can.base_top_ids = uout.top_ids;
+            can.base_top_probs = uout.top_probs;
+            can.base_route = Some(rtr);
+        }
     }
 
     // Orthonormalize U0 on CPU & upload d_u0; re-zero d_sk for Stage 1 Q_l sketch!
@@ -3161,7 +3222,12 @@ fn run_dream_qwen4_core(
     // STAGE 4: Hard Canary KL Ray Line Search + Live-Route & BF16 Serve-Time Audit!
     // =========================================================================
     let t_s4 = Instant::now();
-    let taus: [f32; 11] = [0.0, 0.125, 0.25, 0.4, 0.6, 0.8, 1.0, 1.25, 1.6, 2.0, 2.6];
+    let live_gate = args.max_live_can_kl > 0.0 && use_frozen_s3;
+    let mut taus: Vec<f32> = vec![0.0, 0.125, 0.25, 0.4, 0.6, 0.8, 1.0, 1.25, 1.6, 2.0, 2.6];
+    if live_gate {
+        // Live-route KL can bind far earlier than the frozen one: give the search smaller steps.
+        taus.splice(1..1, [0.03, 0.0625]);
+    }
     let mut best_tau = 0.0f32;
     let mut best_gain = 0.0f64;
     let mut best_kl_full = 0.0f64;
@@ -3192,15 +3258,41 @@ fn run_dream_qwen4_core(
             eval_chunk,
         )?;
         let kl_eff = kl_full.max(kl_t1);
-        let ok = kl_eff <= args.max_can_kl as f64;
+        let mut ok = kl_eff <= args.max_can_kl as f64;
+        // `--max-live-can-kl`: the same canaries with live routes (no calibration sequences, so cheap).
+        let mut live_note = String::new();
+        if live_gate {
+            let (_, lkf, lkt, lfl) = eval_qwen4_candidate(
+                &mut *engine,
+                &usc,
+                &mut lora_gpu,
+                &sc,
+                &vsc,
+                &canaries,
+                &[],
+                &[],
+                false,
+                eval_chunk,
+            )?;
+            let live_ok = lkf <= args.max_live_can_kl as f64;
+            ok &= live_ok;
+            live_note = format!(
+                "  live_kl_full={:.6}  live_kl_t1={:.6}  top8_flip={:.2}%{}",
+                lkf,
+                lkt,
+                lfl * 100.0,
+                if live_ok { "" } else { "  OVER_LIVE_KL" }
+            );
+        }
         eprintln!(
-            "  tau={:.3}: gain={:+.5}  can_kl_full={:.6}  can_kl_t1={:.6}  flip={:.2}%  {}",
+            "  tau={:.3}: gain={:+.5}  can_kl_full={:.6}  can_kl_t1={:.6}  flip={:.2}%  {}{}",
             tau,
             gain,
             kl_full,
             kl_t1,
             flip * 100.0,
-            if ok { "OK" } else { "OVER_KL" }
+            if ok { "OK" } else { "OVER_KL" },
+            live_note
         );
         if ok && gain > best_gain {
             best_tau = tau;

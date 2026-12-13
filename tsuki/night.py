@@ -59,7 +59,7 @@ class Settings:
     ignore_users: list[str] = field(default_factory=list)    # TSUKI_IGNORE_USERS
     dream_at: str = "00:00"                  # TSUKI_DREAM_AT  HH:MM or off
     idle_mins: float = 20.0                  # TSUKI_IDLE_MINS
-    window_hours: float = 6.0                # TSUKI_DREAM_WINDOW_HOURS
+    window_hours: float = 2.0                # TSUKI_DREAM_WINDOW_HOURS (start window only; a running dream always finishes)
     dream_reply: str = ""                    # TSUKI_DREAM_REPLY  what chat clients are told during a dream ("" = built-in text)
     model: str = ""                          # TSUKI_MODEL
     model_dir: str = ""                      # TSUKI_MODEL_DIR
@@ -195,11 +195,18 @@ class NightDreamer:
     reply a client gets while the model server is away.
     """
 
-    def __init__(self, settings: Settings, state: Any, poll_secs: float = 20.0) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        state: Any,
+        poll_secs: float = 20.0,
+        started_at: _dt.datetime | None = None,
+    ) -> None:
         self.s = settings
         self.state = state
         self.at = parse_dream_at(settings.dream_at)
         self.poll_secs = poll_secs
+        self.started_at = _dt.datetime.now() if started_at is None else started_at
         self.root = REPO_ROOT
         self.state_path = self.root / "data" / "night_state.json"
         self.report_dir = self.root / "reports"
@@ -272,6 +279,11 @@ class NightDreamer:
     def due(self, now: _dt.datetime) -> str | None:
         key = self.night_key(now)
         if key is None or key == self.last_night:
+            return None
+        # Never retroactively start a dream whose scheduled time had already passed when the
+        # proxy started (use `--dream-now` to force an immediate run). Once a dream has started,
+        # `run_once` always waits for it to finish even if it runs past `window_hours`.
+        if self.window_start(now) < self.started_at:
             return None
         if self.state.idle_seconds() < self.s.idle_mins * 60.0:
             return None

@@ -491,6 +491,7 @@ fn default_dream_args() -> DreamArgs {
 
 fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = default_dream_args();
+    let mut base_eval_explicit = false;
     let mut spine_first = false;
     let mut i = 0;
     while i < raw.len() {
@@ -507,7 +508,7 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --replay-opsd <JSONL>   Prior-night experience replay OPSD JSONL\n  \
                        --hybrid-rlvr           Combine BOTH --opsd-tasks and --rollouts in one Dream\n  \
                        --opsd-weight <F>       Relative weight for OPSD episodes (default: 1.0)\n  \
-                       --base-eval <JSON>      Base eval JSON (for held-out-clean Canary anchors)\n  \
+                       --base-eval <JSON>      Base eval JSON (default for Qwen4: canaries/broad50_base_eval.json)\n  \
                        --tasks <JSONL>         Task definitions JSONL matching base-eval\n  \
                        --out-overlay, --out <PATH>  Output SmallTide overlay.safetensors\n  \
                        --rank <N>              LoRA/Woodbury rank per night (default: 16)\n  \
@@ -572,7 +573,10 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--replay-opsd" => args.replay_opsd_jsonl = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--hybrid-rlvr" => args.hybrid_rlvr = true,
             "--opsd-weight" => args.opsd_weight = next_arg(raw, &mut i, k).parse()?,
-            "--base-eval" => args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--base-eval" => {
+                args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k));
+                base_eval_explicit = true;
+            }
             "--tasks" => args.night1_tasks_jsonl = PathBuf::from(next_arg(raw, &mut i, k)),
             "--out-overlay" | "--out" => args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
@@ -623,6 +627,18 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("Unknown dream option: {other}").into()),
         }
         i += 1;
+    }
+    if !base_eval_explicit && dream_qwen4::is_qwen4_model_dir(&args.model_dir) {
+        if let Some(p) = [
+            "canaries/broad50_base_eval.json",
+            "data/canaries/broad50_base_eval.json",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        {
+            args.base_eval_json = p;
+        }
     }
     if !spine_first {
         return run_dream_auto(&args);
@@ -688,9 +704,14 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         dream_args.out_overlay = PathBuf::from("overlays/qwen4_nightly/overlay.safetensors");
         dream_args.relay_chunk = 64;
         dream_args.max_can_kl = 0.0015;
-        let broad50 = PathBuf::from("data/canaries/broad50_base_eval.json");
-        if broad50.exists() {
-            dream_args.base_eval_json = broad50;
+        for cand in [
+            PathBuf::from("canaries/broad50_base_eval.json"),
+            PathBuf::from("data/canaries/broad50_base_eval.json"),
+        ] {
+            if cand.exists() {
+                dream_args.base_eval_json = cand;
+                break;
+            }
         }
         distill_args.self_distill_cfg.model = "qwen4-35b-a3b".into();
         collect_args.model = "qwen4-35b-a3b".into();
@@ -705,6 +726,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut reload_server = true;
     let mut idle_mins = 0.0f64;
     let mut dry_run = false;
+    let mut base_eval_explicit = false;
     let replay_path = PathBuf::from("data/replay_opsd.jsonl");
 
     let mut i = 0;
@@ -721,7 +743,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --log-dir <DIR>         Waking logs dir (default: data/waking_logs)\n  \
                        --max-dreams <N>        Max distilled waking episodes (default: 96)\n  \
                        --max-can-kl <F>        Hard Canary KL budget (default: 0.0015 for Qwen4)\n  \
-                       --base-eval <JSON>      Canary reference JSON (default: data/canaries/broad50_base_eval.json if present)\n  \
+                       --base-eval <JSON>      Canary reference JSON (default: canaries/broad50_base_eval.json if present)\n  \
                        --step-scale <F>        (Qwen4) take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
                        --canary-ref-base       (Qwen4, with active overlay) canary references from the base weights\n  \
                        --max-live-can-kl <F>   (Qwen4) reject a step whose live-route canary KL exceeds F (default: 0 = off)\n  \
@@ -755,7 +777,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--log-dir" => distill_args.waking_log_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--max-dreams" => distill_args.max_tasks = next_arg(raw, &mut i, k).parse()?,
             "--max-can-kl" => dream_args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
-            "--base-eval" => dream_args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--base-eval" => {
+                dream_args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k));
+                base_eval_explicit = true;
+            }
             "--step-scale" => dream_args.step_scale = next_arg(raw, &mut i, k).parse()?,
             "--canary-ref-base" => dream_args.canary_ref_base = true,
             "--max-live-can-kl" => dream_args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
@@ -785,6 +810,19 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("Unknown sleep option: {other}").into()),
         }
         i += 1;
+    }
+
+    if !base_eval_explicit && dream_qwen4::is_qwen4_model_dir(&dream_args.model_dir) {
+        if let Some(p) = [
+            "canaries/broad50_base_eval.json",
+            "data/canaries/broad50_base_eval.json",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+        {
+            dream_args.base_eval_json = p;
+        }
     }
 
     // Idle guard: never compete with an active daytime user session!

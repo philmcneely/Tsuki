@@ -5,6 +5,7 @@ reports/
 skills/
 *.jsonl
 !tasks/*.jsonl
+!canaries/*.jsonl
 tasks/distilled_waking.jsonl
 *.safetensors
 *.pt

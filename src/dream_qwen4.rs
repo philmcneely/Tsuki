@@ -313,47 +313,58 @@ const QWEN4_MAX_CANARIES: usize = 64;
 /// thinking answers would make every step-size check slow.
 const QWEN4_CANARY_RESP_TOKENS: usize = 320;
 
+/// Default tracked broad canary set for Qwen4 (10 domains x 5 prompts, base outputs).
+const QWEN4_DEFAULT_CANARIES_PATH: &str = "canaries/broad50_base_eval.json";
+
 fn load_qwen4_canaries(
     base_eval_json: &Path,
     tok: &BpeTokenizer,
     max_seq_len: usize,
 ) -> Vec<Q4Canary> {
     let mut out = Vec::new();
-    if let Ok(txt) = std::fs::read_to_string(base_eval_json) {
-        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-            if let Some(arr) = v.get("results").and_then(|x| x.as_array()) {
-                for r in arr {
-                    let passed = r.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
-                    if !passed {
-                        continue;
-                    }
-                    let msgs = r.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                    if msgs.is_empty() {
-                        continue;
-                    }
-                    let tools = r.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                    let rc = r.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
-                    let content = r.get("content").and_then(|x| x.as_str()).unwrap_or("");
-                    let tcs = r.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                    let (p_ids, mut f_ids) =
-                        encode_qwen4_prompt_and_full(tok, &msgs, &tools, rc, content, &tcs, "high");
-                    if p_ids.len() + 4 >= max_seq_len {
-                        continue;
-                    }
-                    f_ids.truncate(max_seq_len.min(p_ids.len() + QWEN4_CANARY_RESP_TOKENS));
-                    if f_ids.len() <= p_ids.len() + 2 {
-                        continue;
-                    }
-                    out.push(Q4Canary {
-                        ids: f_ids,
-                        p_len: p_ids.len(),
-                        base_logps: Vec::new(),
-                        base_top_ids: Vec::new(),
-                        base_top_probs: Vec::new(),
-                        base_route: None,
-                    });
-                    if out.len() >= QWEN4_MAX_CANARIES {
-                        break;
+    let candidates: [&Path; 3] = [
+        base_eval_json,
+        Path::new(QWEN4_DEFAULT_CANARIES_PATH),
+        Path::new("data/canaries/broad50_base_eval.json"),
+    ];
+    let resolved = candidates.iter().copied().find(|p| p.exists());
+    if let Some(path) = resolved {
+        if let Ok(txt) = std::fs::read_to_string(path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if let Some(arr) = v.get("results").and_then(|x| x.as_array()) {
+                    for r in arr {
+                        let passed = r.get("passed").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if !passed {
+                            continue;
+                        }
+                        let msgs = r.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        if msgs.is_empty() {
+                            continue;
+                        }
+                        let tools = r.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        let rc = r.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
+                        let content = r.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                        let tcs = r.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                        let (p_ids, mut f_ids) =
+                            encode_qwen4_prompt_and_full(tok, &msgs, &tools, rc, content, &tcs, "high");
+                        if p_ids.len() + 4 >= max_seq_len {
+                            continue;
+                        }
+                        f_ids.truncate(max_seq_len.min(p_ids.len() + QWEN4_CANARY_RESP_TOKENS));
+                        if f_ids.len() <= p_ids.len() + 2 {
+                            continue;
+                        }
+                        out.push(Q4Canary {
+                            ids: f_ids,
+                            p_len: p_ids.len(),
+                            base_logps: Vec::new(),
+                            base_top_ids: Vec::new(),
+                            base_top_probs: Vec::new(),
+                            base_route: None,
+                        });
+                        if out.len() >= QWEN4_MAX_CANARIES {
+                            break;
+                        }
                     }
                 }
             }

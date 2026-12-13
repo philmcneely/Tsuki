@@ -305,6 +305,14 @@ fn default_qwen4_canaries() -> Vec<(Vec<Value>, Vec<Value>, String, String)> {
     ]
 }
 
+/// Upper bound on an episode's `dream_weight`: a clear reward may count double, never more.
+const QWEN4_MAX_EPISODE_WEIGHT: f32 = 2.0;
+/// At most this many canaries are read from `--base-eval`.
+const QWEN4_MAX_CANARIES: usize = 64;
+/// Only the first tokens of each canary answer are kept: drift shows from the start, and long
+/// thinking answers would make every step-size check slow.
+const QWEN4_CANARY_RESP_TOKENS: usize = 320;
+
 fn load_qwen4_canaries(
     base_eval_json: &Path,
     tok: &BpeTokenizer,
@@ -332,9 +340,7 @@ fn load_qwen4_canaries(
                     if p_ids.len() + 4 >= max_seq_len {
                         continue;
                     }
-                    if f_ids.len() > max_seq_len {
-                        f_ids.truncate(max_seq_len);
-                    }
+                    f_ids.truncate(max_seq_len.min(p_ids.len() + QWEN4_CANARY_RESP_TOKENS));
                     if f_ids.len() <= p_ids.len() + 2 {
                         continue;
                     }
@@ -346,7 +352,7 @@ fn load_qwen4_canaries(
                         base_top_probs: Vec::new(),
                         base_route: None,
                     });
-                    if out.len() >= 12 {
+                    if out.len() >= QWEN4_MAX_CANARIES {
                         break;
                     }
                 }
@@ -512,17 +518,17 @@ fn build_clean_teacher_messages_q4(messages: &[Value], task: &Value) -> Option<V
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    // The hindsight view of this conversation comes first; a lesson written for the same
+    // convention, when there is one, follows it.
     let mut notes = Vec::new();
-    if let Some(sr) = skill_rule {
+    if let Some(h) = hindsight {
+        notes.push(format!("- {h}"));
+    }
+    if let Some(sr) = skill_rule.filter(|sr| Some(*sr) != hindsight) {
         notes.push(format!("- {sr}"));
     }
     if let Some(av) = avoid {
         notes.push(format!("- Avoid: {av}"));
-    }
-    if notes.is_empty() {
-        if let Some(h) = hindsight {
-            notes.push(format!("- {h}"));
-        }
     }
     if notes.is_empty() {
         return None;
@@ -1345,6 +1351,14 @@ fn run_dream_qwen4_core(
             let exp_tool = t.get("expected_tool").and_then(|x| x.as_str());
             let kind = t.get("episode_kind").and_then(|x| x.as_str()).unwrap_or("");
             let is_failed = matches!(kind, "tool_failure" | "loop_retry_abort");
+            // `praised`: the user clearly liked this answer -> raise its own probability (no teacher).
+            let is_praised = kind == "praised";
+            // Per-episode weight from the distiller (clear reward -> higher). Capped so that one
+            // episode, even a wrongly labelled one, never pulls hard.
+            let w = (t.get("dream_weight").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32).clamp(0.0, QWEN4_MAX_EPISODE_WEIGHT);
+            if w <= 0.0 {
+                continue;
+            }
 
             let Some((p_ids, f_ids)) =
                 fit_qwen4_sequence(&tok, &msgs, &tools, rc, content, &tcs, exp_tool, args.max_seq_len)
@@ -1352,15 +1366,16 @@ fn run_dream_qwen4_core(
                 continue;
             };
             let resp_ids = &f_ids[p_ids.len()..];
-            if is_failed {
+            if is_failed || is_praised {
+                let sign = if is_praised { 1.0 } else { -1.0 };
                 // OPSD v2: failed trajectories get gentle Reverse-KL suppression (never Forward-KL onto derailed prefix!)
                 seqs.push(Q4Seq {
                     task_id: tid,
                     is_opsd: false,
                     is_tool: !tools.is_empty(),
-                    passed: false,
-                    r_eff: 0.0,
-                    group_mu: 0.35 * args.opsd_weight,
+                    passed: is_praised,
+                    r_eff: if is_praised { 1.0 } else { 0.0 },
+                    group_mu: if is_praised { 1.0 - 0.35 * args.opsd_weight * w } else { 0.35 * args.opsd_weight * w },
                     p_len: p_ids.len(),
                     ids: f_ids,
                     teacher_ids: Vec::new(),
@@ -1368,7 +1383,7 @@ fn run_dream_qwen4_core(
                     teacher_top_ids: Vec::new(),
                     teacher_top_probs: Vec::new(),
                     base_teacher_kl: Vec::new(),
-                    adv: -0.35 * args.opsd_weight,
+                    adv: sign * 0.35 * args.opsd_weight * w,
                     logps: Vec::new(),
                     weights: Vec::new(),
                     token_advs: Vec::new(),
@@ -1400,7 +1415,7 @@ fn run_dream_qwen4_core(
                     teacher_top_ids: Vec::new(),
                     teacher_top_probs: Vec::new(),
                     base_teacher_kl: Vec::new(),
-                    adv: args.opsd_weight,
+                    adv: args.opsd_weight * w,
                     logps: Vec::new(),
                     weights: Vec::new(),
                     token_advs: Vec::new(),
@@ -3303,6 +3318,16 @@ fn run_dream_qwen4_core(
         }
     }
 
+    // Brake: a night moves only part of the way to the best step it found, so learning comes
+    // from many nights, each a little, rather than from one night as far as it can go.
+    let step_scale = args.step_scale.clamp(0.0, 1.0);
+    if best_tau > 0.0 && step_scale < 1.0 {
+        eprintln!(
+            "  [Stage 4] step scale {step_scale:.2}: tau {best_tau:.3} -> {:.3}",
+            best_tau * step_scale
+        );
+        best_tau *= step_scale;
+    }
     let best_scales: Vec<f32> = base_blk_scales.iter().map(|&x| x * best_tau).collect();
     let (mut final_layer_scales, mut final_value_scales) = split_scales(&best_scales);
 

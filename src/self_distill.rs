@@ -42,7 +42,8 @@ impl Default for SelfDistillConfig {
             skills_dir: std::path::PathBuf::from("skills"),
             concurrency: 2,
             timeout_secs: 120,
-            drop_low_value: true,
+            // Volume over sharp rules: an episode with no lesson is still trained, at half weight.
+            drop_low_value: false,
         }
     }
 }
@@ -256,6 +257,7 @@ fn label_meaning(kind: &str, triggers: &[&str]) -> &'static str {
         "tool_recovery" => "THIS_TURN answered a tool error, and the calls it made then succeeded",
         "tool_success" => "the calls made in THIS_TURN succeeded",
         "user_correction" => "the user's message looked like a correction of the assistant, and THIS_TURN is the assistant's next attempt",
+        "praised" => "the user clearly praised the result of THIS_TURN afterwards",
         _ if triggers.contains(&"abort") => "the client aborted THIS_TURN before it finished",
         _ if triggers.contains(&"retry") => "THIS_TURN is a second attempt at a request the client sent again",
         _ => "THIS_TURN ran into a repetition loop or hit the length limit",
@@ -376,6 +378,11 @@ fn build_episode_summary(ep: &Value, known: &str) -> String {
         }
         _ => s.push_str("  (not recorded)\n"),
     }
+    if let Some(p) = ep.get("praise_text").and_then(|v| v.as_str()) {
+        if !p.trim().is_empty() {
+            s.push_str(&format!("\nWHAT_THE_USER_SAID_AFTERWARDS:\n  {}\n", indent(&cut_middle(p.trim(), 300))));
+        }
+    }
 
     s.push_str(&format!(
         "\nLABEL_FROM_THE_LOG_SCAN (may be wrong): {kind} = {}\n",
@@ -387,45 +394,33 @@ fn build_episode_summary(ep: &Value, known: &str) -> String {
     s
 }
 
-/// The instructions for turning one episode into a lesson.
-const DISTILL_SYSTEM_PROMPT: &str = r#"You review one turn of an AI assistant's real work and decide what it should do next time. Your lesson is never shown to the assistant while it works. Overnight a copy of the assistant reads the lesson and answers situations like this one again, and the assistant is trained toward those answers, so that it acts on the lesson without seeing it. A wrong or vague lesson trains in the wrong behaviour, and a missing lesson costs little, so write one only when the evidence supports it.
+/// The instructions for reading one episode with hindsight. The note is the teacher's view of
+/// the turn, written from what happened afterwards; it is not a rule distilled for every case.
+const DISTILL_SYSTEM_PROMPT: &str = r#"You read one turn of an AI assistant's real work, together with what happened after it, and write down what the assistant would have done in this turn if it had already known how things turned out.
 
-You are given the user's request, the steps since the request, THIS_TURN (the action to judge), and what happened next. An automatic scan has labelled the episode. The label is a guess from the tool results and can be wrong.
+Your note is never shown to the assistant while it works. Overnight a copy of the assistant reads the conversation with your note added and answers THIS_TURN again, and the assistant is trained a little toward that answer. Many conversations are trained this way each night, each only a little, so the assistant picks up how things are done here gradually, the way a person learns on the job. You do not need to find a rule that holds everywhere. A plain, concrete note about this conversation is what is wanted.
 
-Work in this order.
+You are given the user's request, the steps since the request, THIS_TURN, and what happened next: the results of its calls, and what the user said afterwards when that was recorded. An automatic scan has labelled the episode; the label is a guess and can be wrong.
 
-1. What happened. Decide whether the assistant's action in THIS_TURN was a mistake, was good, or cannot be told from the evidence.
-   - Judge from WHAT_HAPPENED_NEXT and from what the user said, not from the label.
-   - A result that only contains words like "error" or "failed" inside data it returned (a file that was read, a page, a list of emails) is not a failure.
-   - An action that was reasonable and failed for an outside reason (a site that is down, a page that no longer exists) is not the assistant's mistake.
-   - A second attempt that repeats a call that just failed, unchanged, is a mistake.
+1. What happened. Say whether THIS_TURN was a mistake, was good, or cannot be told.
+   - Judge from what happened next and from what the user said, not from the label.
+   - Clear praise from the user afterwards ("great", "thanks, that's it", "やっとできた") means the result was good.
+   - A result that only contains words like "error" or "failed" inside data it returned (a file, a page, a list) is not a failure.
+   - An action that was reasonable and failed for an outside reason (a site that is down) is not the assistant's mistake.
+   - A call repeated unchanged right after it failed is a mistake.
 
-2. Cause. Name the specific thing that made it fail or made it work: the parameter, the path, the tool chosen, the step left out, the guess made where a check was possible. If you cannot name it, the action is "unclear".
+2. The note (hindsight_note). One to three sentences, written as the teacher's view of THIS_TURN:
+   - When the turn went wrong and the evidence shows what works (a later call that succeeded, the user's correction), say what to do here instead, with the exact tool, parameter or value that worked.
+   - When it took several tries, say what the try that worked did, so that it can be done at the first try.
+   - When the turn was good, say briefly what it did right here: the tool, the parameter, the check.
+   - Stay with this conversation. Concrete details from it (a path prefix, a cluster name, a time zone, a channel) are useful; do not widen them into advice for other situations.
+   - Write nothing the evidence does not show. No common-sense advice ("be careful", "verify first").
 
-3. Lesson. Write one only if an assistant that had read it beforehand would have acted differently: avoided the mistake, or got right at the first try what here took a second try.
+3. reward_clear (written as the key worth_keeping): true when the evidence gives a clear signal: an error followed by a fix that worked, a user's correction, the user's praise, or a non-trivial call whose result shows it did what was asked. false for an ordinary turn with no clear signal; it is still kept, at lower weight.
 
-A good lesson
-- is triggered before the mistake where that is possible: by what the assistant is about to do (which tool, with what kind of input) or by the kind of request, so that it gets it right at the first try. When there is an error text, add it as a second way to recognise the situation;
-- gives the exact recipe the evidence shows working: the tool, the parameter names and their shape, the command as it has to be written. When the evidence shows how the result was confirmed, include that check;
-- carries the cause, so that it applies wherever that cause applies and no further;
-- holds for this tool or this environment in general, beyond this one conversation;
-- contains nothing the evidence does not show: no extra steps, no guessed limits, names or paths;
-- is as long as its specifics need and no longer: skill_rule in one to three sentences, avoid in one.
+4. Optional lesson. Fill skill_name, title, when_to_use, skill_rule and avoid only when this conversation shows a convention of this environment that will come up again (a path prefix, a required parameter, which cluster or channel to use), and the evidence shows it working. Otherwise leave them as empty strings. If KNOWN_LESSONS already holds the same lesson, reuse its exact skill_name. A new name starts with the tool and says the action: db_query_use_replica.
 
-Set worth_keeping to false instead of writing a lesson that
-- is common sense for any assistant ("verify before answering", "handle errors", "be careful with paths");
-- is true only for this one file, id, date or person;
-- forbids something that is often the right thing to do, because it went wrong once;
-- you cannot support from the evidence shown;
-- or when the action was "unclear".
-
-Example of the difference, for an edit that failed because the text to replace was not found:
-  weak:   "Be careful to use the correct text when editing files."
-  useful: when_to_use "When about to call edit_file on a file that was read earlier in the conversation or changed since, and whenever edit_file answers that old_string was not found." skill_rule "Read the part of the file to change again and copy the current text exactly, including indentation, into old_string; afterwards check that the result reports one replacement." avoid "Writing old_string from memory, or retrying the edit with the same old_string."
-
-Names. If KNOWN_LESSONS already holds this lesson, use its exact skill_name, so the evidence for it adds up. Use a new skill_name only for a lesson that is not there. A new name starts with the tool and says the action: run_python_add_module_path.
-
-Privacy. No personal names, email addresses, account details, schedules, secrets or user folder names. Write <path>, <id> or <domain> for specifics that are not part of the lesson. A fact about the environment that is the lesson itself (a module directory, a parameter name, a command that works) stays as it is.
+Privacy. No personal names, email addresses, account details, secrets or user folder names in the lesson fields; write <path>, <id> or <name>. A fact about the environment that the note is about (a directory, a parameter, a command that works) stays as it is.
 
 Write in English. Output only one JSON object with exactly these keys, in this order:
 {
@@ -433,15 +428,14 @@ Write in English. Output only one JSON object with exactly these keys, in this o
   "action_was": "mistake" or "good" or "unclear",
   "cause": "one sentence, or an empty string when unclear",
   "worth_keeping": true or false,
-  "skill_name": "snake_case",
-  "title": "a short title",
+  "hindsight_note": "the teacher's view of THIS_TURN, one to three sentences",
+  "skill_name": "snake_case or empty",
+  "title": "a short title or empty",
   "category": "user_correction" or "tool_recovery" or "tool_failure" or "tool_success",
-  "when_to_use": "the trigger, one sentence starting with When",
-  "skill_rule": "what to do",
-  "avoid": "the specific mistake seen here, or an empty string",
-  "hindsight_note": "one sentence that gives the trigger and the action together"
-}
-When worth_keeping is false, leave the keys after it as empty strings."#;
+  "when_to_use": "one sentence starting with When, or empty",
+  "skill_rule": "what to do, or empty",
+  "avoid": "the specific mistake seen here, or empty"
+}"#;
 
 fn call_model_distill(
     cfg: &SelfDistillConfig,
@@ -492,6 +486,10 @@ fn call_model_distill(
 /// True when the model's reading of the turn (`mistake`, `good`, `unclear`) contradicts the label
 /// the log scan gave the episode. A reply without a reading contradicts nothing.
 fn label_disagrees(episode_kind: &str, action_was: &str) -> bool {
+    // The user's own praise outranks the model's reading of the turn.
+    if episode_kind == "praised" {
+        return false;
+    }
     let labelled_failed = matches!(episode_kind, "tool_failure" | "loop_retry_abort");
     match action_was {
         "good" => labelled_failed,
@@ -775,12 +773,33 @@ pub fn run_self_distill(
                     stats.dropped += 1;
                     continue;
                 }
+                // The model's hindsight view of the turn is the teacher's note; without one the
+                // scan's plain account of what happened stays.
+                if !dj.hindsight_note.trim().is_empty() {
+                    if let Some(obj) = ep.as_object_mut() {
+                        obj.insert("hindsight_note".into(), json!(dj.hindsight_note.trim()));
+                    }
+                }
+                if !dj.worth_keeping {
+                    // No clear reward: still a conversation to learn from, at half weight.
+                    if let Some(obj) = ep.as_object_mut() {
+                        let w = obj.get("dream_weight").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                        obj.insert("dream_weight".into(), json!(w * 0.5));
+                    }
+                }
+                if !dj.worth_keeping || dj.skill_rule.trim().is_empty() {
+                    // Most conversations carry no convention worth a skill: trained, not listed.
+                    stats.kept += 1;
+                    enriched.push(ep);
+                    continue;
+                }
                 let fallback_slug = format!("{}_{}", ep_kind, &ep_id[ep_id.len().saturating_sub(6)..]);
                 let slug = normalize_slug(&dj.skill_name, &fallback_slug);
                 let cat = match dj.category.trim() {
                     "user_correction" | "tool_recovery" | "tool_failure" | "tool_success" => dj.category.trim().to_string(),
                     _ => match ep_kind.as_str() {
                         "user_correction" | "tool_recovery" | "tool_failure" | "tool_success" => ep_kind.clone(),
+                        "praised" => "tool_success".to_string(),
                         _ => "tool_failure".to_string(),
                     },
                 };
@@ -827,7 +846,7 @@ pub fn run_self_distill(
                     source_episodes: Vec::new(),
                 });
                 match ep_kind.as_str() {
-                    "tool_success" => entry.success_count += 1,
+                    "tool_success" | "praised" => entry.success_count += 1,
                     "tool_recovery" | "user_correction" => entry.recovery_count += 1,
                     _ => entry.failure_count += 1,
                 }

@@ -47,7 +47,7 @@ impl Default for DistillArgs {
             waking_log_dir: PathBuf::from("data/waking_logs"),
             out_jsonl: PathBuf::from("tasks/distilled_waking.jsonl"),
             users: Vec::new(),
-            max_tasks: 24,
+            max_tasks: 96,
             max_chars: 4000,
             max_tools: 6,
             include_loops: true,
@@ -250,6 +250,218 @@ fn extract_message_text(m: &Value) -> String {
     }
 }
 
+/// Multilingual correction cues (Japanese + English).
+const CORRECTION_JA: &[&str] = &[
+    "違う", "ちがう", "じゃなくて", "ではなく", "間違い", "まちがい",
+    "直して", "修正して", "やり直", "そうじゃない", "そうではなく",
+    "ダメ", "だめ", "ミス", "バグ", "動かない", "おかしい", "間違って",
+    "じゃないよ", "じゃないです", "失敗して", "変えて", "ちゃう",
+];
+const CORRECTION_EN: &[&str] = &[
+    "that's wrong", "thats wrong", "you're wrong", "not what i",
+    "instead of", "no, ", "wrong ", "incorrect", "mistake",
+    "didn't work", "did not work", "doesn't work", "broken",
+    "please fix", "fix that", "fix it", "don't do", "stop using",
+    "actually, ", "you missed", "you forgot",
+];
+
+fn has_correction_cue(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    CORRECTION_JA.iter().any(|c| text.contains(c)) || CORRECTION_EN.iter().any(|c| low.contains(c))
+}
+
+/// Clear praise from the user: a reward that needs no judge.
+const PRAISE_JA: &[&str] = &[
+    "ありがとう", "すごい", "すごっ", "助かった", "助かる", "完璧", "最高", "さすが",
+    "ばっちり", "バッチリ", "できた！", "できた!", "やっとできた", "うまくいった", "動いた",
+];
+const PRAISE_EN: &[&str] = &[
+    "great", "thanks", "thank you", "perfect", "awesome", "excellent", "amazing",
+    "exactly what", "finally", "that worked", "it works!", "works now", "well done",
+    "brilliant", "nice",
+];
+
+/// The user's own words: metadata a client puts in front (`<now>…</now>` and the like) is
+/// dropped.
+fn strip_leading_tags(text: &str) -> &str {
+    let mut s = text.trim_start();
+    while s.starts_with('<') {
+        let Some(gt) = s.find('>') else { break };
+        let tag = &s[1..gt];
+        if tag.is_empty() || tag.contains(' ') || tag.starts_with('/') {
+            break;
+        }
+        let close = format!("</{tag}>");
+        match s.find(&close) {
+            Some(end) => s = s[end + close.len()..].trim_start(),
+            None => break,
+        }
+    }
+    s
+}
+
+/// Praise opens the message ("Great, thanks! Now …"): the cue must be in its first line, and
+/// that line must not be a question.
+fn has_praise_cue(text: &str) -> bool {
+    let words = strip_leading_tags(text);
+    let first: &str = words.lines().next().unwrap_or("");
+    let first = take_head_chars(first, 80);
+    if first.contains('?') || first.contains('？') {
+        return false;
+    }
+    let low = first.to_ascii_lowercase();
+    PRAISE_JA.iter().any(|c| first.contains(c)) || PRAISE_EN.iter().any(|c| low.contains(c))
+}
+
+/// What the user said about the run of assistant turns before it, when it was clear praise.
+#[derive(Debug, Clone)]
+struct Praise {
+    text: String,
+    /// The praised result took several calls or came after an error: trial and error that
+    /// ended well, the clearest reward there is.
+    after_trial: bool,
+}
+
+/// Key of an assistant turn's text, the same whether read from a later request's history or
+/// from the response of its own record.
+fn turn_text_key(text: &str) -> Option<String> {
+    let norm: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.chars().count() < 8 {
+        return None;
+    }
+    Some(fnv1a_hex(take_head_chars(&norm, 400).as_bytes()))
+}
+
+fn tool_call_ids(m: &Value) -> Vec<String> {
+    m.get("tool_calls")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|tc| tc.get("id").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Praise in the newest user message of a request, for the assistant turns since the user's
+/// previous message. Returns the praise, the key of the praised final turn's text, and the
+/// call ids of the last tool-calling turn of the run (the call that finally worked).
+fn detect_praise(msgs: &[Value]) -> Option<(Praise, Option<String>, Vec<String>)> {
+    let u_idx = msgs.len().checked_sub(1)?;
+    if msg_role(&msgs[u_idx]) != "user" {
+        return None;
+    }
+    let u_full = extract_message_text(&msgs[u_idx]);
+    let u_text = u_full.trim();
+    if u_text.is_empty() || !has_praise_cue(u_text) || has_correction_cue(take_tail_chars(u_text, 400)) {
+        return None;
+    }
+    let u_tail = take_head_chars(strip_leading_tags(u_text), 200);
+    let a_idx = (0..u_idx).rev().find(|&i| msg_role(&msgs[i]) == "assistant")?;
+    let run_start = (0..a_idx).rev().find(|&i| msg_role(&msgs[i]) == "user").map_or(0, |i| i + 1);
+    let run = &msgs[run_start..u_idx];
+    let calls: usize = run
+        .iter()
+        .filter(|m| msg_role(m) == "assistant")
+        .map(|m| m.get("tool_calls").and_then(|v| v.as_array()).map_or(0, |a| a.len()))
+        .sum();
+    let errors = run
+        .iter()
+        .filter(|m| msg_role(m) == "tool" && classify_tool_output(&tool_message_text(m)) == ToolVerdict::Error)
+        .count();
+    let last_calls = run
+        .iter()
+        .rev()
+        .find(|m| msg_role(m) == "assistant" && !tool_call_ids(m).is_empty())
+        .map(tool_call_ids)
+        .unwrap_or_default();
+    let praise = Praise {
+        text: redact_secrets(take_tail_chars(u_tail, 200)),
+        after_trial: errors > 0 || calls >= 3,
+    };
+    Some((praise, turn_text_key(&extract_message_text(&msgs[a_idx])), last_calls))
+}
+
+/// A detour that got there: since the user's last message a call of this same tool failed,
+/// other turns came in between, and now the tool works. (A failure right before this turn is
+/// a plain recovery instead.)
+fn detour_after_error(msgs: &[Value], resp_tools: &[String]) -> bool {
+    let run: Vec<&Value> = msgs.iter().rev().take_while(|m| msg_role(m) != "user").collect();
+    let mut name_of: HashMap<String, String> = HashMap::new();
+    for m in &run {
+        if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                let id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let f = tc.get("function").unwrap_or(tc);
+                if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
+                    name_of.insert(id.to_string(), n.to_string());
+                }
+            }
+        }
+    }
+    let trailing = run.iter().take_while(|m| msg_role(m) == "tool").count();
+    // Newest first: the latest earlier result of the same tool must be its failure, so this is
+    // the first time it works since then ("finally"), not one more call in a run that works.
+    for m in run.iter().skip(trailing) {
+        if msg_role(m) != "tool" {
+            continue;
+        }
+        let same_tool = m
+            .get("tool_call_id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| name_of.get(id).map(String::as_str))
+            .or_else(|| m.get("name").and_then(|v| v.as_str()))
+            .is_some_and(|n| resp_tools.iter().any(|t| t == n));
+        if same_tool {
+            return classify_tool_output(&tool_message_text(m)) == ToolVerdict::Error;
+        }
+    }
+    false
+}
+
+/// How much one episode counts in the dream. A clear reward counts more; a label read from
+/// heuristics counts little, so a wrong one does little harm. The dream caps it at 2.
+fn episode_weight(kind: &str, praise: Option<&Praise>, detour: bool) -> f64 {
+    match (kind, praise) {
+        ("praised", Some(p)) if p.after_trial => 2.0,
+        ("praised", _) => 0.5,
+        ("tool_recovery" | "user_correction", Some(_)) => 2.0,
+        ("tool_recovery" | "user_correction", None) => 1.5,
+        ("tool_failure", _) => 1.0,
+        ("tool_success", _) if detour => 1.0,
+        ("tool_success", _) => 0.5,
+        _ => 0.7,
+    }
+}
+
+/// What happened after the turn, in plain words: the teacher's view when no lesson was
+/// written, without distilling the episode into a rule.
+fn outcome_note(kind: &str, outcomes: &[(String, ToolOutcome)], prior_err: Option<&str>, correction: Option<&str>, praise: Option<&Praise>) -> String {
+    let first_ok = outcomes.first().map(|(_, o)| cut_middle(o.snippet.trim(), 160)).unwrap_or_default();
+    let mut s = match kind {
+        "user_correction" => format!(
+            "The user had said \"{}\"; this answer follows that.",
+            cut_middle(correction.unwrap_or("").trim(), 200)
+        ),
+        "tool_recovery" => format!(
+            "After the error \"{}\", this call worked and returned: {first_ok}",
+            cut_middle(prior_err.unwrap_or("").trim(), 160)
+        ),
+        "tool_failure" => format!("This call came back with an error: {first_ok}"),
+        _ if !first_ok.is_empty() => format!("This call worked and returned: {first_ok}"),
+        _ => String::new(),
+    };
+    if let Some(p) = praise {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        s.push_str(&format!("The user then said \"{}\".", p.text.trim()));
+    }
+    s
+}
+
 /// Detects when a user explicitly corrected the assistant's immediately preceding turn!
 /// Handles both plain-string and multimodal-array OpenAI `user` messages, and looks back
 /// up to 6 messages so 1-2 tool calls made while applying the user's fix are also captured.
@@ -282,25 +494,7 @@ fn detect_user_correction(msgs: &[Value]) -> Option<(String, String)> {
     }
     // Check tail of user message (where actual user utterance sits even if framework prepends metadata)
     let u_tail = take_tail_chars(u_trimmed, 1500);
-    let u_low = u_tail.to_ascii_lowercase();
-
-    // Multilingual correction cues (Japanese + English)
-    const JA_CUES: &[&str] = &[
-        "違う", "ちがう", "じゃなくて", "ではなく", "間違い", "まちがい",
-        "直して", "修正して", "やり直", "そうじゃない", "そうではなく",
-        "ダメ", "だめ", "ミス", "バグ", "動かない", "おかしい", "間違って",
-        "じゃないよ", "じゃないです", "失敗して", "変えて", "ちゃう",
-    ];
-    const EN_CUES: &[&str] = &[
-        "that's wrong", "thats wrong", "you're wrong", "not what i",
-        "instead of", "no, ", "wrong ", "incorrect", "mistake",
-        "didn't work", "did not work", "doesn't work", "broken",
-        "please fix", "fix that", "fix it", "don't do", "stop using",
-        "actually, ", "you missed", "you forgot",
-    ];
-    let matched = JA_CUES.iter().any(|c| u_tail.contains(c))
-        || EN_CUES.iter().any(|c| u_low.contains(c));
-    if !matched {
+    if !has_correction_cue(u_tail) {
         return None;
     }
 
@@ -1078,6 +1272,10 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     // Because we scan newest-first, turn k+1's tool output is already indexed before turn k!
     const MAX_OUTCOME_INDEX: usize = 16384;
     let mut tool_outcomes: HashMap<String, ToolOutcome> = HashMap::new();
+    // Praise seen in a newer request, keyed by the praised turn (its text, or the ids of the
+    // call that finally worked), found again when the scan reaches that turn's own record.
+    let mut praise_by_text: HashMap<String, Praise> = HashMap::new();
+    let mut praise_by_call: HashMap<String, Praise> = HashMap::new();
 
     // With `--self-distill` the model reads every episode and keeps only those with a real lesson
     // (about half, on real logs), so twice as many are extracted as the night needs.
@@ -1160,6 +1358,21 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                 }
             }
 
+            if praise_by_text.len() + praise_by_call.len() > MAX_OUTCOME_INDEX {
+                praise_by_text.clear();
+                praise_by_call.clear();
+            }
+            if let Some((p, text_key, last_calls)) = detect_praise(msgs) {
+                if let Some(k) = text_key {
+                    praise_by_text.entry(k).or_insert_with(|| p.clone());
+                }
+                if p.after_trial {
+                    for id in last_calls {
+                        praise_by_call.entry(id).or_insert_with(|| p.clone());
+                    }
+                }
+            }
+
             let Some(sig) = rec.get("signals").and_then(|v| v.as_object()) else {
                 return true;
             };
@@ -1217,6 +1430,26 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                     .map(|s| s.trim().chars().count() >= 24)
                     .unwrap_or(false);
 
+            // Did the user praise this turn afterwards? Its text, or the call that finally worked.
+            let resp_text = rec
+                .get("response")
+                .and_then(|r| r.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let praise: Option<Praise> = if clean_resp && !any_linked_err {
+                turn_text_key(resp_text)
+                    .and_then(|k| praise_by_text.get(&k).cloned())
+                    .or_else(|| {
+                        resp_tc_pairs
+                            .iter()
+                            .filter_map(|(id, _)| id.as_ref())
+                            .find_map(|id| praise_by_call.get(id).cloned())
+                    })
+            } else {
+                None
+            };
+            let detour = detour_after_error(msgs, &resp_tcs);
+
             // Classify episode kind (user corrections, recoveries, verified failures, verified successes, loops)
             let mut triggered: Vec<&'static str> = Vec::new();
             let episode_kind: &'static str;
@@ -1228,6 +1461,19 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                     triggered.push("verified_recovery");
                 }
                 episode_kind = "user_correction";
+            } else if praise.is_some() && args.include_tool_errors && prompt_err && all_linked_ok {
+                // A fix after an error that the user then praised.
+                triggered.push("tool_err");
+                triggered.push("verified_recovery");
+                triggered.push("praised");
+                episode_kind = "tool_recovery";
+            } else if praise.is_some() && (all_linked_ok || (resp_tcs.is_empty() && resp_has_body)) {
+                // The user said it was good: the reward needs no judge.
+                triggered.push("praised");
+                if praise.as_ref().is_some_and(|p| p.after_trial) {
+                    triggered.push("after_trial");
+                }
+                episode_kind = "praised";
             } else if args.include_loops && (b("has_loop_suspect") || b("hit_max_tokens")) {
                 triggered.push("loop_or_len");
                 episode_kind = "loop_retry_abort";
@@ -1252,6 +1498,9 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
             } else if args.include_successes && clean_resp && all_linked_ok && !resp_tcs.is_empty() {
                 // Verified clean success ("うまくいったもの")
                 triggered.push("verified_tool_success");
+                if detour {
+                    triggered.push("detour");
+                }
                 episode_kind = "tool_success";
             } else {
                 return true;
@@ -1264,6 +1513,7 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
                 "tool_recovery" => cap_recovery,
                 "tool_failure" => cap_failure,
                 "tool_success" => cap_success,
+                "praised" => cap_recovery,
                 _ => cap_loop_abort,
             };
             if cur_bucket >= bucket_cap {
@@ -1273,7 +1523,7 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
             // Enforce per-tool diversity (never throttle user_correction or tool_recovery!)
             if let Some(primary_tool) = resp_tcs.first() {
                 let tc_cnt = *tool_usage_in_dreams.get(primary_tool).unwrap_or(&0);
-                if episode_kind != "tool_recovery" && episode_kind != "user_correction" && tc_cnt >= per_tool_cap {
+                if !matches!(episode_kind, "tool_recovery" | "user_correction" | "praised") && tc_cnt >= per_tool_cap {
                     return true;
                 }
             }
@@ -1371,10 +1621,25 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
             if !outcomes_json.is_empty() {
                 task_obj.insert("observed_tool_outcomes".into(), Value::Array(outcomes_json));
             }
-            if prompt_err {
-                if let Some(pe) = last_tool_error_snippet(msgs) {
-                    task_obj.insert("prior_error_snippet".into(), json!(pe));
-                }
+            let prior_err = if prompt_err { last_tool_error_snippet(msgs) } else { None };
+            if let Some(pe) = &prior_err {
+                task_obj.insert("prior_error_snippet".into(), json!(pe));
+            }
+            let note = outcome_note(
+                episode_kind,
+                &linked_outcomes,
+                prior_err.as_deref(),
+                user_corr_opt.as_ref().map(|(_, c)| c.as_str()),
+                praise.as_ref(),
+            );
+            if !note.is_empty() {
+                // Self-distill replaces this with its own reading when it writes a lesson.
+                task_obj.insert("hindsight_note".into(), json!(note));
+            }
+            task_obj.insert("dream_weight".into(), json!(episode_weight(episode_kind, praise.as_ref(), detour)));
+            if let Some(p) = &praise {
+                task_obj.insert("praise".into(), json!(if p.after_trial { "after_trial" } else { "first_try" }));
+                task_obj.insert("praise_text".into(), json!(p.text));
             }
             if let Some((prior_mistake, user_corr)) = user_corr_opt {
                 task_obj.insert("prior_assistant_mistake".into(), json!(prior_mistake));
@@ -1453,6 +1718,57 @@ mod tests {
 
     fn verdict(s: &str) -> ToolVerdict {
         classify_tool_output(s)
+    }
+
+    #[test]
+    fn praise_after_trial_marks_the_call_that_worked() {
+        let msgs = vec![
+            json!({"role": "user", "content": "open the config"}),
+            call("c1", "fs_read", "{}"),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "Error: file not found"}),
+            call("c2", "fs_read", "{}"),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "max_rows = 100"}),
+            json!({"role": "assistant", "content": "The config sets max_rows to 100."}),
+            json!({"role": "user", "content": "Finally, thanks!"}),
+        ];
+        let (p, text_key, last) = detect_praise(&msgs).expect("praise");
+        assert!(p.after_trial);
+        assert_eq!(last, vec!["c2".to_string()]);
+        assert_eq!(text_key, turn_text_key("The config sets max_rows   to 100."));
+        assert_eq!(episode_weight("praised", Some(&p), false), 2.0);
+    }
+
+    #[test]
+    fn praise_on_the_first_try_counts_less_and_a_correction_is_not_praise() {
+        let first = vec![
+            json!({"role": "user", "content": "how many rows?"}),
+            json!({"role": "assistant", "content": "There are 482113 rows."}),
+            json!({"role": "user", "content": "すごい！ありがとう"}),
+        ];
+        let (p, _, _) = detect_praise(&first).expect("praise");
+        assert!(!p.after_trial);
+        assert_eq!(episode_weight("praised", Some(&p), false), 0.5);
+        let corrected = vec![
+            json!({"role": "user", "content": "how many rows?"}),
+            json!({"role": "assistant", "content": "There are 482113 rows."}),
+            json!({"role": "user", "content": "thanks, but that's wrong: use replica-2"}),
+        ];
+        assert!(detect_praise(&corrected).is_none());
+        // A question that happens to contain a cue is not praise; client metadata is skipped.
+        let question = vec![
+            json!({"role": "user", "content": "load it"}),
+            json!({"role": "assistant", "content": "The overlay is loaded now."}),
+            json!({"role": "user", "content": "<now>Fri, Dec 11, 2026</now>\nm, so is this overlay? I still don't understand how it works"}),
+        ];
+        assert!(detect_praise(&question).is_none());
+        let tagged = vec![
+            json!({"role": "user", "content": "load it"}),
+            json!({"role": "assistant", "content": "The overlay is loaded now."}),
+            json!({"role": "user", "content": "<now>Fri, Dec 11, 2026</now>\nGreat, thanks! Next, the report."}),
+        ];
+        assert!(detect_praise(&tagged).is_some());
+        assert_eq!(episode_weight("tool_success", None, true), 1.0);
+        assert_eq!(episode_weight("tool_success", None, false), 0.5);
     }
 
     #[test]

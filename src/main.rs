@@ -303,7 +303,7 @@ fn cmd_distill(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --log-dir <DIR>         Waking logs directory (default: data/waking_logs)\n  \
                        --out <JSONL>           Output tasks JSONL (default: tasks/distilled_waking.jsonl)\n  \
                        --user <ID>             Filter to user folder (repeatable)\n  \
-                       --max-tasks <N>         Max distilled episodes (default: 24)\n  \
+                       --max-tasks <N>         Max distilled episodes (default: 96)\n  \
                        --max-chars <N>         Max trimmed prompt chars (default: 4000)\n  \
                        --max-tools <N>         Prune tool schemas to N relevant tools (default: 8)\n  \
                        --no-successes          Skip verified clean-success tool episodes\n  \
@@ -314,7 +314,7 @@ fn cmd_distill(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --api-key <KEY>         Optional Bearer API key\n  \
                        --skills-dir <DIR>      Output skills directory (default: skills)\n  \
                        --concurrency <N>       Parallel self-distill threads (default: 2)\n  \
-                       --keep-all              Do not drop episodes marked worth_keeping=false"
+                       --drop-low-value        Drop episodes marked worth_keeping=false (default: keep them at half weight)"
                 );
                 return Ok(());
             }
@@ -336,6 +336,7 @@ fn cmd_distill(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--skills-dir" => args.self_distill_cfg.skills_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--concurrency" => args.self_distill_cfg.concurrency = next_arg(raw, &mut i, k).parse()?,
             "--keep-all" => args.self_distill_cfg.drop_low_value = false,
+            "--drop-low-value" => args.self_distill_cfg.drop_low_value = true,
             other => return Err(format!("Unknown distill option: {other}").into()),
         }
         i += 1;
@@ -449,6 +450,7 @@ fn default_dream_args() -> DreamArgs {
         init_overlay: None,
         canary_ref_base: false,
         max_live_can_kl: 0.0,
+        step_scale: 0.8,
         rank: 16,
         max_stacked_rank: 128,
         r0: 64,
@@ -515,6 +517,7 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --canary-ref-base       (Qwen4, with --init-overlay) canary references from the base weights, so\n  \
                                                the KL ceiling bounds the total drift from the base\n  \
                        --max-live-can-kl <F>   (Qwen4) also reject a step whose live-route canary KL exceeds F (default: 0 = off)\n  \
+                       --step-scale <F>        (Qwen4) take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
                        --coda-only             Update only Coda L18..L23 (default: all 24 physical layers)\n  \
                        --routes <MODE>         auto|frozen|live: replay the reference Top-8 expert sets in\n  \
                                                probes + KL guard (auto = frozen unless --coda-only)\n  \
@@ -575,6 +578,7 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--canary-ref-base" => args.canary_ref_base = true,
             "--max-live-can-kl" => args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
+            "--step-scale" => args.step_scale = next_arg(raw, &mut i, k).parse()?,
             "--rank" => args.rank = next_arg(raw, &mut i, k).parse()?,
             "--max-stacked-rank" => args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--r0" => args.r0 = next_arg(raw, &mut i, k).parse()?,
@@ -711,7 +715,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --model <NAME>          Served model name for self-distill/collect (default: qwen4-35b-a3b)\n  \
                        --model-dir <DIR>       Model checkpoint dir (default: Qwen4-35B-A3B-NVFP4; auto-detects Inkling/Qwen4)\n  \
                        --log-dir <DIR>         Waking logs dir (default: data/waking_logs)\n  \
-                       --max-dreams <N>        Max distilled waking episodes (default: 24)\n  \
+                       --max-dreams <N>        Max distilled waking episodes (default: 96)\n  \
                        --max-can-kl <F>        Hard Canary KL budget (default: 0.0015 for Qwen4)\n  \
                        --seed-tasks <JSONL>    Seed RLVR tasks JSONL (repeatable)\n  \
                        --opsd                  Dream directly via Hindsight OPSD on self-distilled waking logs\n  \

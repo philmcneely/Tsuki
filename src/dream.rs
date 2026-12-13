@@ -65,6 +65,9 @@ pub struct DreamArgs {
     /// reject a tau whose live full-token KL exceeds this. `0` = off (the frozen-route KL alone
     /// decides, which can read ~30x below the live drift).
     pub max_live_can_kl: f32,
+    /// Qwen4: the night's step is this fraction of the best tau the line search found (the live
+    /// audit then checks the smaller step). `1` = no brake.
+    pub step_scale: f32,
     pub rank: usize,
     /// Cumulative rank cap when stacking across nights (`64` => `<= ~32 MB`, `0` = uncapped).
     pub max_stacked_rank: usize,

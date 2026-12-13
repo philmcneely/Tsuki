@@ -75,7 +75,7 @@ struct ModelDistillJson {
     action_was: String,
     #[serde(default)]
     cause: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", alias = "reward_clear")]
     worth_keeping: bool,
     #[serde(default)]
     skill_name: String,
@@ -409,18 +409,18 @@ You are given the user's request, the steps since the request, THIS_TURN, and wh
    - An action that was reasonable and failed for an outside reason (a site that is down) is not the assistant's mistake.
    - A call repeated unchanged right after it failed is a mistake.
 
-2. The note (hindsight_note). One to three sentences, written as the teacher's view of THIS_TURN:
-   - When the turn went wrong and the evidence shows what works (a later call that succeeded, the user's correction), say what to do here instead, with the exact tool, parameter or value that worked.
-   - When it took several tries, say what the try that worked did, so that it can be done at the first try.
-   - When the turn was good, say briefly what it did right here: the tool, the parameter, the check.
-   - Stay with this conversation. Concrete details from it (a path prefix, a cluster name, a time zone, a channel) are useful; do not widen them into advice for other situations.
+2. The note (hindsight_note). One or two short sentences (under ~30 words), written as the teacher's view of THIS_TURN:
+   - When THIS_TURN fixed an earlier error, followed a user's correction, or succeeded after several tries, say what to do at the first try: the exact tool, parameter or value that worked.
+   - When THIS_TURN itself failed, state briefly what went wrong from the error shown; do not invent fixes not in the evidence.
+   - When THIS_TURN was good on the first try, state briefly what approach or convention worked without copying one-off IDs, timestamps, or filenames.
+   - Stay with this conversation. Concrete environment details (a path prefix, a cluster name, a time zone, a channel) are useful; do not widen them into advice for other situations.
    - Write nothing the evidence does not show. No common-sense advice ("be careful", "verify first").
 
-3. reward_clear (written as the key worth_keeping): true when the evidence gives a clear signal: an error followed by a fix that worked, a user's correction, the user's praise, or a non-trivial call whose result shows it did what was asked. false for an ordinary turn with no clear signal; it is still kept, at lower weight.
+3. worth_keeping: true when the evidence gives a clear reward signal: an error followed by a fix that worked, a user's correction, the user's praise, or a non-trivial call whose result shows it did what was asked. false for an ordinary turn with no clear signal; it is still kept, at lower weight.
 
 4. Optional lesson. Fill skill_name, title, when_to_use, skill_rule and avoid only when this conversation shows a convention of this environment that will come up again (a path prefix, a required parameter, which cluster or channel to use), and the evidence shows it working. Otherwise leave them as empty strings. If KNOWN_LESSONS already holds the same lesson, reuse its exact skill_name. A new name starts with the tool and says the action: db_query_use_replica.
 
-Privacy. No personal names, email addresses, account details, secrets or user folder names in the lesson fields; write <path>, <id> or <name>. A fact about the environment that the note is about (a directory, a parameter, a command that works) stays as it is.
+Privacy. No personal names, email addresses, account details, secrets or user folder names in hindsight_note or the lesson fields; write <path>, <id> or <name>. A fact about the environment that the note is about (a directory, a parameter, a command that works) stays as it is.
 
 Write in English. Output only one JSON object with exactly these keys, in this order:
 {
@@ -428,7 +428,7 @@ Write in English. Output only one JSON object with exactly these keys, in this o
   "action_was": "mistake" or "good" or "unclear",
   "cause": "one sentence, or an empty string when unclear",
   "worth_keeping": true or false,
-  "hindsight_note": "the teacher's view of THIS_TURN, one to three sentences",
+  "hindsight_note": "the teacher's view of THIS_TURN, one or two short sentences",
   "skill_name": "snake_case or empty",
   "title": "a short title or empty",
   "category": "user_correction" or "tool_recovery" or "tool_failure" or "tool_success",
@@ -486,15 +486,16 @@ fn call_model_distill(
 /// True when the model's reading of the turn (`mistake`, `good`, `unclear`) contradicts the label
 /// the log scan gave the episode. A reply without a reading contradicts nothing.
 fn label_disagrees(episode_kind: &str, action_was: &str) -> bool {
-    // The user's own praise outranks the model's reading of the turn.
+    // User praise outranks "unclear", but if the model clearly sees a mistake (e.g. a false
+    // positive praise cue), leave the episode out rather than training a mistake upward.
     if episode_kind == "praised" {
-        return false;
+        return action_was == "mistake";
     }
     let labelled_failed = matches!(episode_kind, "tool_failure" | "loop_retry_abort");
     match action_was {
         "good" => labelled_failed,
-        // A tool failure is trained as something to move away from, so it needs a clear mistake.
-        "unclear" => episode_kind == "tool_failure",
+        // Both tool_failure and loop_retry_abort are trained negatively, so both need a clear mistake.
+        "unclear" => labelled_failed,
         "mistake" => !labelled_failed,
         _ => false,
     }
@@ -780,7 +781,7 @@ pub fn run_self_distill(
                         obj.insert("hindsight_note".into(), json!(dj.hindsight_note.trim()));
                     }
                 }
-                if !dj.worth_keeping {
+                if !dj.worth_keeping && ep_kind != "praised" {
                     // No clear reward: still a conversation to learn from, at half weight.
                     if let Some(obj) = ep.as_object_mut() {
                         let w = obj.get("dream_weight").and_then(|v| v.as_f64()).unwrap_or(1.0);
@@ -1176,7 +1177,12 @@ pub fn update_replay_pool(
             let Ok(ep) = serde_json::from_str::<Value>(&line) else { continue };
             let kind = ep.get("episode_kind").and_then(|v| v.as_str()).unwrap_or("");
             let has_hs = !ep.get("hindsight_note").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
-            if has_hs && (kind == "user_correction" || kind == "tool_recovery" || kind == "tool_success") {
+            if has_hs
+                && matches!(
+                    kind,
+                    "user_correction" | "tool_recovery" | "tool_success" | "praised"
+                )
+            {
                 let id = ep.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if !id.is_empty() && seen.insert(id.clone()) {
                     by_id.push((id, ep));
@@ -1386,13 +1392,43 @@ mod tests {
         assert!(label_disagrees("tool_failure", "unclear"));
         assert!(!label_disagrees("tool_failure", "mistake"));
         assert!(label_disagrees("loop_retry_abort", "good"));
-        assert!(!label_disagrees("loop_retry_abort", "unclear"));
+        assert!(label_disagrees("loop_retry_abort", "unclear"));
+        assert!(!label_disagrees("loop_retry_abort", "mistake"));
         assert!(label_disagrees("tool_success", "mistake"));
         assert!(label_disagrees("tool_recovery", "mistake"));
         assert!(!label_disagrees("tool_recovery", "good"));
         assert!(!label_disagrees("tool_success", "unclear"));
+        // Praised turns trust user praise over "unclear", but reject explicit mistakes.
+        assert!(!label_disagrees("praised", "good"));
+        assert!(!label_disagrees("praised", "unclear"));
+        assert!(label_disagrees("praised", "mistake"));
         // An older model reply without the field changes nothing.
         assert!(!label_disagrees("tool_failure", ""));
+    }
+
+    #[test]
+    fn replay_pool_includes_praised_and_model_json_accepts_reward_clear_alias() {
+        let parsed: ModelDistillJson =
+            serde_json::from_str(r#"{"reward_clear": false, "hindsight_note": "ok"}"#).unwrap();
+        assert!(!parsed.worth_keeping);
+
+        let dir = std::env::temp_dir().join(format!("tsuki_replay_praised_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let distilled = dir.join("distilled.jsonl");
+        let replay = dir.join("replay.jsonl");
+        fs::write(
+            &distilled,
+            "{\"id\":\"p1\",\"episode_kind\":\"praised\",\"hindsight_note\":\"Used replica-2.\"}\n\
+             {\"id\":\"f1\",\"episode_kind\":\"tool_failure\",\"hindsight_note\":\"Bad path.\"}\n",
+        )
+        .unwrap();
+        let n = update_replay_pool(&distilled, &replay, 8).unwrap();
+        assert_eq!(n, 1);
+        let body = fs::read_to_string(&replay).unwrap();
+        assert!(body.contains("\"id\":\"p1\""));
+        assert!(!body.contains("\"id\":\"f1\""));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

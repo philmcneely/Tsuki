@@ -1351,7 +1351,6 @@ fn run_dream_qwen4_core(
             let exp_tool = t.get("expected_tool").and_then(|x| x.as_str());
             let kind = t.get("episode_kind").and_then(|x| x.as_str()).unwrap_or("");
             let is_failed = matches!(kind, "tool_failure" | "loop_retry_abort");
-            // `praised`: the user clearly liked this answer -> raise its own probability (no teacher).
             let is_praised = kind == "praised";
             // Per-episode weight from the distiller (clear reward -> higher). Capped so that one
             // episode, even a wrongly labelled one, never pulls hard.
@@ -1366,16 +1365,15 @@ fn run_dream_qwen4_core(
                 continue;
             };
             let resp_ids = &f_ids[p_ids.len()..];
-            if is_failed || is_praised {
-                let sign = if is_praised { 1.0 } else { -1.0 };
+            if is_failed {
                 // OPSD v2: failed trajectories get gentle Reverse-KL suppression (never Forward-KL onto derailed prefix!)
                 seqs.push(Q4Seq {
                     task_id: tid,
                     is_opsd: false,
                     is_tool: !tools.is_empty(),
-                    passed: is_praised,
-                    r_eff: if is_praised { 1.0 } else { 0.0 },
-                    group_mu: if is_praised { 1.0 - 0.35 * args.opsd_weight * w } else { 0.35 * args.opsd_weight * w },
+                    passed: false,
+                    r_eff: 0.0,
+                    group_mu: 0.35 * args.opsd_weight * w,
                     p_len: p_ids.len(),
                     ids: f_ids,
                     teacher_ids: Vec::new(),
@@ -1383,7 +1381,7 @@ fn run_dream_qwen4_core(
                     teacher_top_ids: Vec::new(),
                     teacher_top_probs: Vec::new(),
                     base_teacher_kl: Vec::new(),
-                    adv: sign * 0.35 * args.opsd_weight * w,
+                    adv: -0.35 * args.opsd_weight * w,
                     logps: Vec::new(),
                     weights: Vec::new(),
                     token_advs: Vec::new(),
@@ -1391,6 +1389,8 @@ fn run_dream_qwen4_core(
                     critic_feats: Vec::new(),
                 });
             } else if let Some(t_msgs) = build_clean_teacher_messages_q4(&msgs, &t) {
+                // OPSD Forward-KL: includes praised episodes whenever a hindsight_note or lesson
+                // is present, so the update follows teacher divergence rather than 1-sample REINFORCE.
                 let Some((tp_ids, _)) =
                     fit_qwen4_sequence(&tok, &t_msgs, &tools, "", "", &[], exp_tool, args.max_seq_len - resp_ids.len().min(args.max_seq_len / 2))
                 else {
@@ -1416,6 +1416,29 @@ fn run_dream_qwen4_core(
                     teacher_top_probs: Vec::new(),
                     base_teacher_kl: Vec::new(),
                     adv: args.opsd_weight * w,
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    token_advs: Vec::new(),
+                    dh_top: Vec::new(),
+                    critic_feats: Vec::new(),
+                });
+            } else if is_praised {
+                // Fallback when a praised turn carries neither hindsight_note nor distilled_skill.
+                seqs.push(Q4Seq {
+                    task_id: tid,
+                    is_opsd: false,
+                    is_tool: !tools.is_empty(),
+                    passed: true,
+                    r_eff: 1.0,
+                    group_mu: 1.0 - 0.35 * args.opsd_weight * w,
+                    p_len: p_ids.len(),
+                    ids: f_ids,
+                    teacher_ids: Vec::new(),
+                    teacher_p_len: 0,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    adv: 0.35 * args.opsd_weight * w,
                     logps: Vec::new(),
                     weights: Vec::new(),
                     token_advs: Vec::new(),
@@ -1722,6 +1745,11 @@ fn run_dream_qwen4_core(
         );
     }
     drop(ref_swaps);
+    // With `--canary-ref-base`, `canaries` holds base-weight references (for Stage 4 cumulative
+    // drift gating), while `stage3_canaries` captures the overlaid-weight references from the
+    // Phase 0 U0 pass so Stage 3 NNQP measures incremental per-block curvature without the fixed
+    // KL(base || init_overlay) offset.
+    let mut stage3_canaries: Vec<Q4Canary> = Vec::new();
     ctx.op = Qwen4StreamOp::Phase0U0Sketch;
     for can in &mut canaries {
         let nr = can.ids.len() - can.p_len;
@@ -1745,9 +1773,18 @@ fn run_dream_qwen4_core(
             Some(&mut ctx),
             Some(eval_chunk),
         )?;
-        if !ref_base {
-            let targets_tok = &can.ids[can.p_len..];
-            let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, targets_tok, true)?;
+        let targets_tok = &can.ids[can.p_len..];
+        let uout = engine.dream_unembed_top64(&usc, &cap.final_mixed, targets_tok, true)?;
+        if ref_base {
+            stage3_canaries.push(Q4Canary {
+                ids: can.ids.clone(),
+                p_len: can.p_len,
+                base_logps: uout.logps,
+                base_top_ids: uout.top_ids,
+                base_top_probs: uout.top_probs,
+                base_route: Some(rtr),
+            });
+        } else {
             can.base_logps = uout.logps;
             can.base_top_ids = uout.top_ids;
             can.base_top_probs = uout.top_probs;
@@ -1800,6 +1837,172 @@ fn run_dream_qwen4_core(
         }
     }
     eprintln!("[Phase 0] Canary U0 null-space ready in {:.2}s", t_p0.elapsed().as_secs_f64());
+
+    // =========================================================================
+    // OPTIONAL: `--kl-floor-diag` — Measure live-route vs frozen-route KL floor at tau=0 and
+    // under tiny/real LoRA scales (with per-layer top-8 flip & worst-canary breakdown).
+    // =========================================================================
+    if args.kl_floor_diag {
+        eprintln!("\n[Qwen4 --kl-floor-diag] Running live-route / frozen-route floor diagnostic on {} canaries...", canaries.len());
+        let run_diag = |label: &str,
+                        eng: &mut Qwen4Engine<CudaBackend>,
+                        lora_opt: Option<&Qwen4DreamLora>,
+                        frozen: bool|
+         -> Result<(), Box<dyn std::error::Error>> {
+            let mut sum_kf = 0.0f64;
+            let mut sum_kt = 0.0f64;
+            let mut n_toks = 0usize;
+            let mut layer_flips = vec![0usize; n_layers];
+            let mut layer_cells = vec![0usize; n_layers];
+            let mut per_can: Vec<(usize, f64, f64, f64)> = Vec::new();
+            for (ci, can) in canaries.iter().enumerate() {
+                let replay = if frozen { can.base_route.as_ref() } else { None };
+                let mut rec = Some(Qwen4RouteTrace::new(n_layers, can.ids.len()));
+                let cap = vram_aware(eng).prefill_for_dream(
+                    &can.ids,
+                    can.p_len - 1,
+                    can.ids.len() - 1,
+                    false,
+                    lora_opt,
+                    None,
+                    rec.as_mut(),
+                    replay,
+                    None,
+                    Some(eval_chunk),
+                )?;
+                let targets = &can.ids[can.p_len..];
+                let uout = eng.dream_unembed_top64(&usc, &cap.final_mixed, targets, true)?;
+                let (kf, kt, nt) = compute_canary_kl(
+                    &can.base_logps,
+                    &uout.logps,
+                    &can.base_top_ids,
+                    &can.base_top_probs,
+                    &uout.top_ids,
+                    &uout.top_probs,
+                );
+                sum_kf += kf;
+                sum_kt += kt;
+                n_toks += nt;
+                let mut cflip = 0.0f64;
+                if let (Some(br), Some(nr)) = (&can.base_route, &rec) {
+                    cflip = br.set_flip_fraction(nr);
+                    for l in 0..n_layers {
+                        let nt_l = (br.routes[l].len() / 16).min(nr.routes[l].len() / 16);
+                        for t in 0..nt_l {
+                            let mut sa = [0u32; 8];
+                            let mut sb = [0u32; 8];
+                            sa.copy_from_slice(&br.routes[l][t * 16..t * 16 + 8]);
+                            sb.copy_from_slice(&nr.routes[l][t * 16..t * 16 + 8]);
+                            sa.sort_unstable();
+                            sb.sort_unstable();
+                            if sa != sb {
+                                layer_flips[l] += 1;
+                            }
+                            layer_cells[l] += 1;
+                        }
+                    }
+                }
+                per_can.push((ci, kf / nt.max(1) as f64, kt / nt.max(1) as f64, cflip));
+            }
+            let tot_cells: usize = layer_cells.iter().sum();
+            let tot_flips: usize = layer_flips.iter().sum();
+            let flip_pct = 100.0 * tot_flips as f64 / tot_cells.max(1) as f64;
+            eprintln!(
+                "  [{label}] kl_full={:.6}  kl_t1={:.6}  top8_flip={:.2}%",
+                sum_kf / n_toks.max(1) as f64,
+                sum_kt / n_toks.max(1) as f64,
+                flip_pct
+            );
+            // Print 8-block flip averages (B0..B7)
+            let mut blk_str = String::new();
+            for bi in 0..8 {
+                let f: usize = (bi * 5..(bi * 5 + 5).min(n_layers)).map(|l| layer_flips[l]).sum();
+                let c: usize = (bi * 5..(bi * 5 + 5).min(n_layers)).map(|l| layer_cells[l]).sum();
+                blk_str.push_str(&format!(" B{bi}={:.1}%", 100.0 * f as f64 / c.max(1) as f64));
+            }
+            eprintln!("    flips/block:{blk_str}");
+            per_can.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let worst: Vec<String> = per_can
+                .iter()
+                .take(5)
+                .map(|(ci, kf, kt, fl)| format!("#{ci}(kf={kf:.4},kt={kt:.4},fl={:.1}%)", fl * 100.0))
+                .collect();
+            eprintln!("    worst canaries: {}", worst.join(" "));
+            Ok(())
+        };
+
+        run_diag("tau=0.000 lora=None frozen", engine, None, true)?;
+        run_diag("tau=0.000 lora=None live  ", engine, None, false)?;
+
+        // Test 1: `b = ALL ZEROS` at `scale = 1.0` -> `apply_lora_branch` runs, mathematically adds 0.0!
+        // If this gives non-zero KL / flips, `apply_lora_branch` / `tsuki_gemm_abt_scale_add` has a bug!
+        let in_f0 = match engine.cfg.layer_kinds[0] {
+            Qwen4LayerKind::LinearAttention => engine.cfg.linear_num_value_heads * engine.cfg.linear_value_head_dim,
+            Qwen4LayerKind::FullAttention => engine.cfg.num_attention_heads * engine.cfg.head_dim,
+        };
+        let zero_b_ad = vec![LowRankAdapter {
+            key: layer_meta[0].attn_key.clone(),
+            layer_idx: 0,
+            role: TargetRole::Qwen4AttnOut,
+            out_f: h,
+            in_f: in_f0,
+            rank: 1,
+            a: vec![1.0f32 / (in_f0 as f32).sqrt(); in_f0],
+            b: vec![0.0f32; h],
+        }];
+        let mut lora_zb = build_qwen4_lora_gpu(b, &zero_b_ad, n_layers, engine.prefill_chunk.min(engine.sc.max_rows), stream)?;
+        lora_zb.scales[0] = 1.0;
+        run_diag("L00 zero_B scale=1.0 frozen", engine, Some(&lora_zb), true)?;
+        run_diag("L00 zero_B scale=1.0 live  ", engine, Some(&lora_zb), false)?;
+        free_qwen4_lora_gpu(b, lora_zb);
+
+        // Test 2: non-zero rank-1 adapter on L00 at tiny scales (1e-7, 1e-5, 1e-3) via LoRA vs actual BF16 patch!
+        eprintln!(
+            "  [norms] L00 attn_norm={:.4}  L20 attn_norm={:.4}",
+            layer_meta[0].attn_norm, layer_meta[20].attn_norm
+        );
+        let a0 = vec![1.0f32 / (in_f0 as f32).sqrt(); in_f0];
+        let mut b0 = vec![1.0f32 / (h as f32).sqrt(); h];
+        for v in &mut b0 {
+            *v *= 0.01 * layer_meta[0].attn_norm;
+        }
+        let ad0 = LowRankAdapter {
+            key: layer_meta[0].attn_key.clone(),
+            layer_idx: 0,
+            role: TargetRole::Qwen4AttnOut,
+            out_f: h,
+            in_f: in_f0,
+            rank: 1,
+            a: a0,
+            b: b0,
+        };
+        let mut lora_d = build_qwen4_lora_gpu(b, &[ad0.clone()], n_layers, engine.prefill_chunk.min(engine.sc.max_rows), stream)?;
+        for sc in [1e-7f32, 1e-5, 1e-3] {
+            lora_d.scales.fill(0.0);
+            lora_d.scales[0] = sc;
+            run_diag(&format!("L00 LoRA scale={sc:.0e} frozen"), engine, Some(&lora_d), true)?;
+            run_diag(&format!("L00 LoRA scale={sc:.0e} live  "), engine, Some(&lora_d), false)?;
+        }
+        free_qwen4_lora_gpu(b, lora_d);
+
+        // Test 3: actual BF16-baked patch on L00 (no LoRA side-branch at all!)
+        if patch_gpu {
+            for sc in [1e-3f32, 1e-2, 1e-1] {
+                let patched = apply_lowrank_to_bf16(&layer_meta[0].attn_bf16, &ad0, sc);
+                let changed_elems = patched
+                    .chunks_exact(2)
+                    .zip(layer_meta[0].attn_bf16.chunks_exact(2))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                engine.patch_layer_bf16(0, QWEN4_ROLE_ATTN_OUT, &patched)?;
+                run_diag(&format!("L00 BF16 scale={sc:.0e} (chg={changed_elems}) frozen"), engine, None, true)?;
+                run_diag(&format!("L00 BF16 scale={sc:.0e} (chg={changed_elems}) live  "), engine, None, false)?;
+            }
+            engine.patch_layer_bf16(0, QWEN4_ROLE_ATTN_OUT, &layer_meta[0].attn_bf16)?;
+        }
+        engine.free_dream_unembed_scratch(usc);
+        return Ok(serde_json::json!({"mode": "kl-floor-diag"}));
+    }
 
     // =========================================================================
     // STAGE 1: On-GPU Null-Space Q_l Sketch + Exact Top-64 Pullback (`dh_top`)
@@ -3130,15 +3333,10 @@ fn run_dream_qwen4_core(
         };
         pick_even(&tool_pairs, take_tool, &mut cal_indices);
         pick_even(&code_pairs, take_code, &mut cal_indices);
-        for &oi in opsd_idx.iter().take(32usize.saturating_sub(cal_indices.len())) {
-            cal_indices.push(oi);
-        }
+        pick_strided(&opsd_idx, 32usize.saturating_sub(cal_indices.len()), &mut cal_indices);
         if cal_indices.is_empty() {
-            let n = seqs.len().min(32);
-            let stride = seqs.len() as f64 / n.max(1) as f64;
-            for j in 0..n {
-                cal_indices.push(((j as f64 * stride) as usize).min(seqs.len() - 1));
-            }
+            let all_idx: Vec<usize> = (0..seqs.len()).collect();
+            pick_strided(&all_idx, 32, &mut cal_indices);
         }
     }
     let cal_seqs: Vec<&Q4Seq> = cal_indices.iter().map(|&i| &seqs[i]).collect();
@@ -3169,6 +3367,9 @@ fn run_dream_qwen4_core(
     let mut lora_gpu = build_qwen4_lora_gpu(b, &adapters, n_layers, engine.prefill_chunk.min(engine.sc.max_rows), stream)?;
 
     // Probe each block independently -> equalize KL curvature -> solve NNQP!
+    // When `--canary-ref-base` is active, probe incremental KL against `stage3_canaries`
+    // (the overlaid weights) so prior-night drift does not distort per-block curvature.
+    let s3_canaries: &[Q4Canary] = if stage3_canaries.is_empty() { &canaries } else { &stage3_canaries };
     let mut blk_gain = vec![0.0f64; n_blk];
     let mut blk_kl = vec![0.0f64; n_blk];
     let mut blk_eps = vec![0.0f64; n_blk];
@@ -3183,7 +3384,7 @@ fn run_dream_qwen4_core(
             &mut lora_gpu,
             &sc,
             &vsc,
-            &canaries,
+            s3_canaries,
             &cal_seqs,
             &cal_routes,
             use_frozen_s3,
@@ -3217,7 +3418,17 @@ fn run_dream_qwen4_core(
             h_mat[i * n_blk + j] = if i == j { 1.0 } else { 0.05 };
         }
     }
-    let u_opt = solve_nnqp(&h_mat, &rhs, n_blk, 2000);
+    let mut u_opt = solve_nnqp(&h_mat, &rhs, n_blk, 2000);
+    // Prune negligible (<2% KL-share) noise blocks so tiny early-layer scales (e.g. B0=0.1%)
+    // do not wake up 40-layer MoE top-8 routing cascades for practically zero gain.
+    let pruned = prune_small_kl_blocks(&mut u_opt, 0.02);
+    if !pruned.is_empty() {
+        let desc: Vec<String> = pruned
+            .iter()
+            .map(|&(bi, pct)| format!("{}({:.1}%)", blocks[bi].name, pct * 100.0))
+            .collect();
+        eprintln!("[Stage 3] pruned negligible blocks (<2% KL share): {}", desc.join(" "));
+    }
     let mut base_blk_scales = vec![0.0f32; n_blk];
     let u_norm: f64 = u_opt.iter().map(|x| x * x).sum::<f64>().sqrt();
     if u_norm > 1e-12 {
@@ -3254,6 +3465,58 @@ fn run_dream_qwen4_core(
         args.max_can_kl,
         if use_frozen_s3 { "frozen + live audit" } else { "live" }
     );
+    if ref_base {
+        let zero_sc = vec![0.0f32; n_layers];
+        let (_, zkf, zkt, _) = eval_qwen4_candidate(
+            &mut *engine,
+            &usc,
+            &mut lora_gpu,
+            &zero_sc,
+            &zero_sc,
+            &canaries,
+            &[],
+            &[],
+            use_frozen_s3,
+            eval_chunk,
+        )?;
+        eprintln!(
+            "  tau=0.000 (init_overlay vs base): can_kl_full={:.6}  can_kl_t1={:.6}",
+            zkf, zkt
+        );
+    }
+    // Measure Qwen4's discrete MoE routing / sparse-indexer butterfly-effect floor for THIS exact
+    // active block mask at tau = 1e-5 (~1e-7 relative weight perturbation, zero real learning step).
+    // Measured against `s3_canaries` (the overlaid weights) so under `--canary-ref-base` prior-night
+    // drift from base is NOT subtracted out.
+    let mut live_floor_kl_full = 0.0f64;
+    let mut live_floor_kl_t1 = 0.0f64;
+    let mut live_floor_flip = 0.0f64;
+    let has_active_blocks = base_blk_scales.iter().any(|&x| x.abs() > 1e-8);
+    if use_frozen_s3 && has_active_blocks {
+        let floor_blk: Vec<f32> = base_blk_scales.iter().map(|&x| x * 1e-5).collect();
+        let (f_sc, f_vsc) = split_scales(&floor_blk);
+        let (_, fkf, fkt, ffl) = eval_qwen4_candidate(
+            &mut *engine,
+            &usc,
+            &mut lora_gpu,
+            &f_sc,
+            &f_vsc,
+            s3_canaries,
+            &[],
+            &[],
+            false,
+            eval_chunk,
+        )?;
+        live_floor_kl_full = fkf;
+        live_floor_kl_t1 = fkt;
+        live_floor_flip = ffl;
+        eprintln!(
+            "  [Stage 4 Live-Route Floor] tau=1e-5: floor_kl_full={:.6}  floor_kl_t1={:.6}  top8_flip={:.2}%",
+            live_floor_kl_full,
+            live_floor_kl_t1,
+            live_floor_flip * 100.0
+        );
+    }
     for &tau in &taus {
         if tau == 0.0 {
             continue;
@@ -3274,7 +3537,8 @@ fn run_dream_qwen4_core(
         )?;
         let kl_eff = kl_full.max(kl_t1);
         let mut ok = kl_eff <= args.max_can_kl as f64;
-        // `--max-live-can-kl`: the same canaries with live routes (no calibration sequences, so cheap).
+        // `--max-live-can-kl`: the same canaries with live routes (no calibration sequences, so cheap),
+        // gating on excess KL above the tau=1e-5 discrete routing floor.
         let mut live_note = String::new();
         if live_gate {
             let (_, lkf, lkt, lfl) = eval_qwen4_candidate(
@@ -3289,11 +3553,13 @@ fn run_dream_qwen4_core(
                 false,
                 eval_chunk,
             )?;
-            let live_ok = lkf <= args.max_live_can_kl as f64;
+            let excess_lkf = (lkf - live_floor_kl_full).max(0.0);
+            let live_ok = excess_lkf <= args.max_live_can_kl as f64;
             ok &= live_ok;
             live_note = format!(
-                "  live_kl_full={:.6}  live_kl_t1={:.6}  top8_flip={:.2}%{}",
+                "  live_kl_full={:.6} (excess={:.6})  live_kl_t1={:.6}  top8_flip={:.2}%{}",
                 lkf,
+                excess_lkf,
                 lkt,
                 lfl * 100.0,
                 if live_ok { "" } else { "  OVER_LIVE_KL" }
@@ -3322,21 +3588,41 @@ fn run_dream_qwen4_core(
     // from many nights, each a little, rather than from one night as far as it can go.
     let step_scale = args.step_scale.clamp(0.0, 1.0);
     if best_tau > 0.0 && step_scale < 1.0 {
-        eprintln!(
-            "  [Stage 4] step scale {step_scale:.2}: tau {best_tau:.3} -> {:.3}",
-            best_tau * step_scale
-        );
+        let orig_tau = best_tau;
         best_tau *= step_scale;
+        let scaled_blk: Vec<f32> = base_blk_scales.iter().map(|&x| x * best_tau).collect();
+        let (sc, vsc) = split_scales(&scaled_blk);
+        let (sg, skf, skt, sfl) = eval_qwen4_candidate(
+            &mut *engine,
+            &usc,
+            &mut lora_gpu,
+            &sc,
+            &vsc,
+            &canaries,
+            &cal_seqs,
+            &cal_routes,
+            use_frozen_s3,
+            eval_chunk,
+        )?;
+        best_gain = sg;
+        best_kl_full = skf;
+        best_kl_t1 = skt;
+        best_flip = sfl;
+        eprintln!(
+            "  [Stage 4] step scale {step_scale:.2}: tau {orig_tau:.3} -> {best_tau:.3}  (gain={sg:+.5}  can_kl_full={skf:.6}  can_kl_t1={skt:.6})"
+        );
     }
     let best_scales: Vec<f32> = base_blk_scales.iter().map(|&x| x * best_tau).collect();
     let (mut final_layer_scales, mut final_value_scales) = split_scales(&best_scales);
 
-    // Live-route audit: guard against actual divergence (live_gain <= 0 or live_kl > max(0.012, 8*max_can_kl))
-    // without crushing tau below Qwen4's ~0.003 discrete 256-expert top-8 routing floor!
+    // Live-route audit: guard against actual divergence (live_gain <= 0 or excess live KL above
+    // the tau=1e-5 discrete routing butterfly floor exceeding max(0.012, 8*max_can_kl)).
     let mut live_audit_gain = best_gain;
     let mut live_audit_kl_full = best_kl_full;
     let mut live_audit_kl_t1 = best_kl_t1;
     let mut live_audit_flip = best_flip;
+    let mut live_audit_kl_excess = best_kl_full;
+    let mut live_audit_kl_t1_excess = best_kl_t1;
     let live_kl_cap = ((args.max_can_kl as f64) * 8.0).max(0.012);
     if best_tau > 0.0 && use_frozen_s3 {
         let mut cur_tau = best_tau;
@@ -3359,13 +3645,19 @@ fn run_dream_qwen4_core(
             live_audit_kl_full = lkf;
             live_audit_kl_t1 = lkt;
             live_audit_flip = lfl;
-            let live_ok = lg > 0.0 && lkf <= live_kl_cap && lkt <= live_kl_cap * 2.5;
+            live_audit_kl_excess = (lkf - live_floor_kl_full).max(0.0);
+            live_audit_kl_t1_excess = (lkt - live_floor_kl_t1).max(0.0);
+            let live_ok = lg > 0.0
+                && live_audit_kl_excess <= live_kl_cap
+                && live_audit_kl_t1_excess <= live_kl_cap * 2.5;
             eprintln!(
-                "[Stage 4 Live-Route Audit] tau={:.3}: gain={:+.5}  live_kl_full={:.6}  live_kl_t1={:.6}  top8_flip={:.2}%  {}",
+                "[Stage 4 Live-Route Audit] tau={:.3}: gain={:+.5}  live_kl_full={:.6} (excess={:.6})  live_kl_t1={:.6} (excess={:.6})  top8_flip={:.2}%  {}",
                 cur_tau,
                 lg,
                 lkf,
+                live_audit_kl_excess,
                 lkt,
+                live_audit_kl_t1_excess,
                 lfl * 100.0,
                 if live_ok { "SAFE" } else { "BACKOFF_0.5X" }
             );
@@ -3412,10 +3704,13 @@ fn run_dream_qwen4_core(
     meta.insert("tsuki_engine".into(), "qwen4-35b-a3b".into());
     meta.insert("tsuki_method".into(), "full40l_method_b_woodbury".into());
     meta.insert("best_tau".into(), format!("{best_tau:.4}"));
+    meta.insert("step_scale".into(), format!("{step_scale:.4}"));
     meta.insert("cal_gain".into(), format!("{best_gain:.6}"));
     meta.insert("live_gain".into(), format!("{live_audit_gain:.6}"));
     meta.insert("can_kl_full".into(), format!("{best_kl_full:.6}"));
     meta.insert("live_kl_full".into(), format!("{live_audit_kl_full:.6}"));
+    meta.insert("live_kl_floor".into(), format!("{live_floor_kl_full:.6}"));
+    meta.insert("live_kl_excess".into(), format!("{live_audit_kl_excess:.6}"));
     meta.insert("live_top8_flip".into(), format!("{live_audit_flip:.5}"));
     meta.insert("train_seqs".into(), format!("{}", seqs.len()));
     meta.insert("train_tokens".into(), format!("{total_train_toks}"));
@@ -3454,7 +3749,9 @@ fn run_dream_qwen4_core(
             })
         })
         .collect();
-    let live_within_kl = live_audit_kl_full <= live_kl_cap && live_audit_gain > 0.0;
+    let live_within_kl = live_audit_kl_excess <= live_kl_cap
+        && live_audit_kl_t1_excess <= live_kl_cap * 2.5
+        && live_audit_gain > 0.0;
     let mut summary = serde_json::json!({
         "engine": "qwen4-35b-a3b",
         "model_dir": args.model_dir.to_string_lossy(),
@@ -3465,18 +3762,26 @@ fn run_dream_qwen4_core(
         "train_tokens": total_train_toks,
         "extra_vram_mib": dream_extra_mib,
         "best_tau": best_tau,
+        "step_scale": step_scale,
         "best_surr": live_audit_gain.max(0.0).max(best_gain),
         "cal_gain": best_gain,
-        "canary_k3_kl": live_audit_kl_full,
+        "canary_k3_kl": live_audit_kl_excess,
         "can_kl_full": best_kl_full,
         "can_kl_tok1": best_kl_t1,
         "live_audit_gain": live_audit_gain,
         "live_audit_kl_full": live_audit_kl_full,
+        "live_audit_kl_floor": live_floor_kl_full,
+        "live_audit_kl_excess": live_audit_kl_excess,
         "live_audit_kl_tok1": live_audit_kl_t1,
+        "live_audit_kl_tok1_floor": live_floor_kl_t1,
+        "live_audit_kl_tok1_excess": live_audit_kl_t1_excess,
         "live_audit_flip": live_audit_flip,
+        "live_audit_flip_floor": live_floor_flip,
         "audit_bf16_bake": {
             "within_kl": live_within_kl,
             "live_kl_full": live_audit_kl_full,
+            "live_kl_floor": live_floor_kl_full,
+            "live_kl_excess": live_audit_kl_excess,
             "live_top8_flip": live_audit_flip,
         },
         "elapsed_secs": t_total.elapsed().as_secs_f64(),
@@ -3536,12 +3841,13 @@ fn run_dream_qwen4_core(
 
     eprintln!("========================================================================");
     eprintln!(
-        "  Qwen4 Dream COMPLETE in {:.2}s | extra VRAM +{:.1} MiB | tau={:.3} | live_gain={:+.5} | live_KL={:.6} (flip={:.2}%)",
+        "  Qwen4 Dream COMPLETE in {:.2}s | extra VRAM +{:.1} MiB | tau={:.3} | live_gain={:+.5} | live_KL={:.6} (excess={:.6}, flip={:.2}%)",
         t_total.elapsed().as_secs_f64(),
         dream_extra_mib,
         best_tau,
         live_audit_gain,
         live_audit_kl_full,
+        live_audit_kl_excess,
         live_audit_flip * 100.0
     );
     eprintln!(
@@ -3553,4 +3859,82 @@ fn run_dream_qwen4_core(
     eprintln!("  Summary saved: {}", summary_path.display());
     eprintln!("========================================================================");
     Ok(summary)
+}
+
+/// Evenly samples up to `max_n` entries across `indices` so Stage 3/4 calibration reflects the
+/// full night (including later episodes and replay) rather than only the newest prefix.
+fn pick_strided(indices: &[usize], max_n: usize, out: &mut Vec<usize>) {
+    let k = indices.len().min(max_n);
+    if k == 0 {
+        return;
+    }
+    if k == indices.len() {
+        out.extend_from_slice(indices);
+        return;
+    }
+    let stride = indices.len() as f64 / k as f64;
+    for j in 0..k {
+        let pos = ((j as f64 * stride) as usize).min(indices.len() - 1);
+        out.push(indices[pos]);
+    }
+}
+
+/// Zeroes out NNQP blocks whose normalized KL share (`u_i^2 / sum_j u_j^2`) is below `min_share`
+/// (never pruning all blocks). Returns `(block_idx, share)` for every pruned non-zero block.
+fn prune_small_kl_blocks(u: &mut [f64], min_share: f64) -> Vec<(usize, f64)> {
+    let total_sq: f64 = u.iter().map(|&x| x * x).sum();
+    if total_sq <= 1e-24 {
+        return Vec::new();
+    }
+    let mut pruned = Vec::new();
+    let keep_any = u.iter().any(|&x| (x * x) / total_sq >= min_share);
+    if !keep_any {
+        return pruned;
+    }
+    for (i, val) in u.iter_mut().enumerate() {
+        let share = (*val * *val) / total_sq;
+        if *val > 0.0 && share < min_share {
+            *val = 0.0;
+            pruned.push((i, share));
+        }
+    }
+    pruned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_strided_covers_full_range_without_duplicates() {
+        let idx: Vec<usize> = (0..100).collect();
+        let mut out = Vec::new();
+        pick_strided(&idx, 32, &mut out);
+        assert_eq!(out.len(), 32);
+        assert_eq!(out[0], 0);
+        assert!(*out.last().unwrap() >= 95);
+        for w in out.windows(2) {
+            assert!(w[0] < w[1], "strictly increasing: {:?}", out);
+        }
+        // When fewer than max_n, returns all elements unchanged.
+        let small = vec![3, 7, 11];
+        let mut out2 = Vec::new();
+        pick_strided(&small, 32, &mut out2);
+        assert_eq!(out2, small);
+    }
+
+    #[test]
+    fn prune_small_kl_blocks_drops_tiny_early_noise_only() {
+        // Mirrors tonight's KL shares: B0=0.1%, B1=0.8%, B2=0.8%, B3=8.2%, B4=41.3%, B5=23.2%, B6=25.2%, B7=0.4%
+        let shares = [0.001f64, 0.008, 0.008, 0.082, 0.413, 0.232, 0.252, 0.004];
+        let mut u: Vec<f64> = shares.iter().map(|&s| s.sqrt()).collect();
+        let pruned = prune_small_kl_blocks(&mut u, 0.02);
+        let pruned_idx: Vec<usize> = pruned.iter().map(|&(i, _)| i).collect();
+        assert_eq!(pruned_idx, vec![0, 1, 2, 7]);
+        assert_eq!(u[0], 0.0);
+        assert_eq!(u[1], 0.0);
+        assert_eq!(u[2], 0.0);
+        assert!(u[3] > 0.0 && u[4] > 0.0 && u[5] > 0.0 && u[6] > 0.0);
+        assert_eq!(u[7], 0.0);
+    }
 }

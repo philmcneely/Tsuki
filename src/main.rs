@@ -688,6 +688,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         dream_args.out_overlay = PathBuf::from("overlays/qwen4_nightly/overlay.safetensors");
         dream_args.relay_chunk = 64;
         dream_args.max_can_kl = 0.0015;
+        let broad50 = PathBuf::from("data/canaries/broad50_base_eval.json");
+        if broad50.exists() {
+            dream_args.base_eval_json = broad50;
+        }
         distill_args.self_distill_cfg.model = "qwen4-35b-a3b".into();
         collect_args.model = "qwen4-35b-a3b".into();
     }
@@ -717,6 +721,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --log-dir <DIR>         Waking logs dir (default: data/waking_logs)\n  \
                        --max-dreams <N>        Max distilled waking episodes (default: 96)\n  \
                        --max-can-kl <F>        Hard Canary KL budget (default: 0.0015 for Qwen4)\n  \
+                       --base-eval <JSON>      Canary reference JSON (default: data/canaries/broad50_base_eval.json if present)\n  \
+                       --step-scale <F>        (Qwen4) take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
+                       --canary-ref-base       (Qwen4, with active overlay) canary references from the base weights\n  \
+                       --max-live-can-kl <F>   (Qwen4) reject a step whose live-route canary KL exceeds F (default: 0 = off)\n  \
                        --seed-tasks <JSONL>    Seed RLVR tasks JSONL (repeatable)\n  \
                        --opsd                  Dream directly via Hindsight OPSD on self-distilled waking logs\n  \
                        --hybrid                Combine BOTH waking OPSD and RLVR rollouts in one Dream\n  \
@@ -747,6 +755,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--log-dir" => distill_args.waking_log_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--max-dreams" => distill_args.max_tasks = next_arg(raw, &mut i, k).parse()?,
             "--max-can-kl" => dream_args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
+            "--base-eval" => dream_args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--step-scale" => dream_args.step_scale = next_arg(raw, &mut i, k).parse()?,
+            "--canary-ref-base" => dream_args.canary_ref_base = true,
+            "--max-live-can-kl" => dream_args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--max-stacked-rank" => dream_args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--seed-tasks" => seed_tasks.push(PathBuf::from(next_arg(raw, &mut i, k))),
             "--opsd" => opsd_mode = true,

@@ -272,23 +272,51 @@ fn has_correction_cue(text: &str) -> bool {
 
 /// Clear praise from the user: a reward that needs no judge.
 const PRAISE_JA: &[&str] = &[
-    "ありがとう", "すごい", "すごっ", "助かった", "助かる", "完璧", "最高", "さすが",
+    "ありがとう", "すごい", "すごっ", "助かった", "完璧", "最高", "さすが",
     "ばっちり", "バッチリ", "できた！", "できた!", "やっとできた", "うまくいった", "動いた",
 ];
 const PRAISE_EN: &[&str] = &[
     "great", "thanks", "thank you", "perfect", "awesome", "excellent", "amazing",
-    "exactly what", "finally", "that worked", "it works!", "works now", "well done",
-    "brilliant", "nice",
+    "exactly what", "finally worked", "finally works", "finally!", "that worked",
+    "it works!", "works now", "well done", "brilliant", "nice",
 ];
 
-/// The user's own words: metadata a client puts in front (`<now>…</now>` and the like) is
-/// dropped.
+/// ASCII word-boundary phrase match on an already-lowercased string, so `"great"` does not
+/// match `"greater"` or `"integrate"`.
+fn contains_ascii_phrase_bounded(low: &str, needle: &str) -> bool {
+    let bytes = low.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || nbytes.len() > bytes.len() {
+        return false;
+    }
+    let check_start = nbytes[0].is_ascii_alphanumeric();
+    let check_end = nbytes[nbytes.len() - 1].is_ascii_alphanumeric();
+    let mut from = 0usize;
+    while let Some(rel) = low[from..].find(needle) {
+        let start = from + rel;
+        let end = start + nbytes.len();
+        let ok_start = !check_start || start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let ok_end = !check_end || end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if ok_start && ok_end {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// The user's own words: metadata a client puts in front (`<now>…</now>`, `<ctx k="v">…</ctx>`)
+/// is dropped.
 fn strip_leading_tags(text: &str) -> &str {
     let mut s = text.trim_start();
     while s.starts_with('<') {
         let Some(gt) = s.find('>') else { break };
-        let tag = &s[1..gt];
-        if tag.is_empty() || tag.contains(' ') || tag.starts_with('/') {
+        let header = &s[1..gt];
+        let tag = header.split_whitespace().next().unwrap_or("");
+        if tag.is_empty()
+            || tag.starts_with('/')
+            || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
+        {
             break;
         }
         let close = format!("</{tag}>");
@@ -309,8 +337,18 @@ fn has_praise_cue(text: &str) -> bool {
     if first.contains('?') || first.contains('？') {
         return false;
     }
+    let ja_direct = PRAISE_JA.iter().any(|c| first.contains(c));
+    // "助かる" / "助かります" is praise only when not a polite future request ("〜してもらえると助かる").
+    let ja_tasukaru = (first.contains("助かる") || first.contains("助かります"))
+        && !["と助か", "ば助か", "たら助か"].iter().any(|p| first.contains(p));
+    if ja_direct || ja_tasukaru {
+        return true;
+    }
     let low = first.to_ascii_lowercase();
-    PRAISE_JA.iter().any(|c| first.contains(c)) || PRAISE_EN.iter().any(|c| low.contains(c))
+    if low.contains("nice to have") || low.contains("thanks in advance") {
+        return false;
+    }
+    PRAISE_EN.iter().any(|c| contains_ascii_phrase_bounded(&low, c))
 }
 
 /// What the user said about the run of assistant turns before it, when it was clear praise.
@@ -1277,10 +1315,19 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     let mut praise_by_text: HashMap<String, Praise> = HashMap::new();
     let mut praise_by_call: HashMap<String, Praise> = HashMap::new();
 
-    // With `--self-distill` the model reads every episode and keeps only those with a real lesson
-    // (about half, on real logs), so twice as many are extracted as the night needs.
+    // With `--self-distill`, over-extract only as much as self-distill is expected to drop:
+    // 2x when `--drop-low-value` discards ordinary turns (~half), or +20% when low-value turns
+    // are kept at half weight (just enough buffer for mislabelled drops).
     let wanted = args.max_tasks.max(1);
-    let extract_limit = if args.self_distill { wanted * 2 } else { wanted };
+    let extract_limit = if args.self_distill {
+        if args.self_distill_cfg.drop_low_value {
+            wanted * 2
+        } else {
+            wanted + wanted.div_ceil(5)
+        }
+    } else {
+        wanted
+    };
 
     // Balanced bucket caps across user corrections, recoveries, failures, clean successes, and loops
     let target = extract_limit;
@@ -1661,10 +1708,7 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     // Optional model-driven self-distillation step (skills + hindsight teacher notes)
     if args.self_distill && !dreams.is_empty() {
         let (enriched, _stats) = run_self_distill(dreams, &args.self_distill_cfg)?;
-        dreams = enriched;
-        if dreams.len() > args.max_tasks {
-            dreams.truncate(args.max_tasks);
-        }
+        dreams = trim_balanced_dreams(enriched, wanted, args.include_successes);
     }
 
     if let Some(parent) = args.out_jsonl.parent() {
@@ -1676,6 +1720,12 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
         writeln!(w, "{}", serde_json::to_string(d)?)?;
     }
     w.flush()?;
+
+    let mut final_kind_counts: HashMap<String, usize> = HashMap::new();
+    for d in &dreams {
+        let k = d.get("episode_kind").and_then(|v| v.as_str()).unwrap_or("unknown");
+        *final_kind_counts.entry(k.to_string()).or_insert(0) += 1;
+    }
 
     let denom = dreams
         .iter()
@@ -1702,7 +1752,7 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     );
     println!(
         "[tsuki-distill] Episode kinds: {:?} | Unique tools: {} | Tool pruning: {:.1} -> {:.1} | Inferred expected_tool: {}",
-        kind_counts,
+        final_kind_counts,
         tool_usage_in_dreams.len(),
         avg_before,
         avg_after,
@@ -1710,6 +1760,56 @@ pub fn run_distill(args: &DistillArgs) -> Result<usize, Box<dyn std::error::Erro
     );
     println!("[tsuki-distill] Wrote -> {}", args.out_jsonl.display());
     Ok(dreams.len())
+}
+
+/// Trims an over-extracted episode list down to `max_tasks` while preserving balanced per-kind
+/// quotas (sized to `max_tasks`) rather than blindly truncating newest-first. Any unused slots
+/// are filled in original order so `max_tasks` is reached whenever enough episodes exist.
+fn trim_balanced_dreams(episodes: Vec<Value>, max_tasks: usize, include_successes: bool) -> Vec<Value> {
+    if episodes.len() <= max_tasks {
+        return episodes;
+    }
+    let cap_user_corr = ((max_tasks as f64) * 0.35).ceil() as usize;
+    let cap_recovery = ((max_tasks as f64) * 0.35).ceil() as usize;
+    let cap_failure = ((max_tasks as f64) * 0.30).ceil() as usize;
+    let cap_success = if include_successes {
+        ((max_tasks as f64) * 0.35).ceil() as usize
+    } else {
+        0
+    };
+    let cap_loop_abort = ((max_tasks as f64) * 0.20).ceil() as usize;
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut kept: Vec<Value> = Vec::with_capacity(max_tasks);
+    let mut overflow: Vec<Value> = Vec::new();
+    for ep in episodes {
+        let kind = ep
+            .get("episode_kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let cap = match kind {
+            "user_correction" => cap_user_corr,
+            "tool_recovery" => cap_recovery,
+            "tool_failure" => cap_failure,
+            "tool_success" => cap_success,
+            "praised" => cap_recovery,
+            _ => cap_loop_abort,
+        };
+        let cur = *counts.get(kind).unwrap_or(&0);
+        if kept.len() < max_tasks && cur < cap {
+            *counts.entry(kind.to_string()).or_insert(0) += 1;
+            kept.push(ep);
+        } else {
+            overflow.push(ep);
+        }
+    }
+    for ep in overflow {
+        if kept.len() >= max_tasks {
+            break;
+        }
+        kept.push(ep);
+    }
+    kept
 }
 
 #[cfg(test)]
@@ -1769,6 +1869,46 @@ mod tests {
         assert!(detect_praise(&tagged).is_some());
         assert_eq!(episode_weight("tool_success", None, true), 1.0);
         assert_eq!(episode_weight("tool_success", None, false), 0.5);
+    }
+
+    #[test]
+    fn praise_word_boundaries_polite_requests_and_attr_tags() {
+        // Substring false positives must not fire.
+        assert!(!has_praise_cue("Filter rows greater than 100."));
+        assert!(!has_praise_cue("Integrate the two services."));
+        assert!(!has_praise_cue("Finally, check the stderr log."));
+        assert!(!has_praise_cue("Nice to have: dark mode."));
+        assert!(!has_praise_cue("Thanks in advance for checking."));
+        assert!(!has_praise_cue("ここを直してもらえると助かる"));
+        assert!(!has_praise_cue("確認していただければ助かります"));
+        // Real praise still fires, including after XML tags with attributes.
+        assert!(has_praise_cue("<now tz=\"UTC\">2026-12-12</now>\nGreat! Now export CSV."));
+        assert!(has_praise_cue("Finally worked, moving on."));
+        assert!(has_praise_cue("助かった！次をお願いします"));
+        assert!(has_praise_cue("助かる！ありがとう"));
+    }
+
+    #[test]
+    fn trim_balanced_dreams_keeps_per_kind_balance() {
+        let mut eps = Vec::new();
+        // 10 tool_success newest, followed by 4 tool_recovery and 4 user_correction.
+        for i in 0..10 {
+            eps.push(json!({"id": format!("s{i}"), "episode_kind": "tool_success"}));
+        }
+        for i in 0..4 {
+            eps.push(json!({"id": format!("r{i}"), "episode_kind": "tool_recovery"}));
+        }
+        for i in 0..4 {
+            eps.push(json!({"id": format!("u{i}"), "episode_kind": "user_correction"}));
+        }
+        let kept = trim_balanced_dreams(eps, 10, true);
+        assert_eq!(kept.len(), 10);
+        let n_s = kept.iter().filter(|e| e["episode_kind"] == "tool_success").count();
+        let n_r = kept.iter().filter(|e| e["episode_kind"] == "tool_recovery").count();
+        let n_u = kept.iter().filter(|e| e["episode_kind"] == "user_correction").count();
+        assert_eq!(n_s, 4); // ceil(10 * 0.35) = 4
+        assert_eq!(n_r, 4);
+        assert_eq!(n_u, 2); // remaining slots filled from user_correction
     }
 
     #[test]

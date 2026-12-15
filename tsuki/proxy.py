@@ -9,6 +9,7 @@ hit_max_tokens, tool errors, loop suspects, TTFT, tok/s) to `data/waking_logs/<u
 from __future__ import annotations
 
 import datetime as _dt
+import fnmatch
 import hashlib
 import http.client
 import json
@@ -34,6 +35,167 @@ HOP_BY_HOP_HEADERS = frozenset({
     "upgrade",
     "host",
 })
+
+_ENV_REF_RE = re.compile(r"^(?:\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)|env:([A-Za-z_][A-Za-z0-9_]*))$")
+
+
+def resolve_env_value(raw: str, environ: dict[str, str] | None = None) -> tuple[str, str | None]:
+    """Resolves `$VAR`, `${VAR}`, or `env:VAR` from `environ` (default `os.environ`).
+
+    Returns `(resolved_value, missing_var_name_or_None)`.
+    """
+    val = (raw or "").strip()
+    if not val:
+        return "", None
+    m = _ENV_REF_RE.match(val)
+    if not m:
+        return val, None
+    var_name = m.group(1) or m.group(2) or m.group(3)
+    env = os.environ if environ is None else environ
+    found = env.get(var_name)
+    if found is None or found.strip() == "":
+        return "", var_name
+    return found.strip(), None
+
+
+@dataclass
+class UpstreamRoute:
+    """Routes matching OpenAI `"model"` names to a separate upstream endpoint, API key & target model."""
+
+    match: str
+    upstream_url: str
+    model: str = ""
+    api_key: str = ""
+    name: str = ""
+    auth_header: str = "Authorization"
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    strip_v1: bool | None = None
+    missing_env: str | None = None
+
+    def __post_init__(self) -> None:
+        self.match = self.match.strip()
+        self.upstream_url = self.upstream_url.strip().rstrip("/")
+        self.model = self.model.strip()
+        self.api_key = self.api_key.strip()
+        self.name = (self.name or self.match).strip()
+        if not self.match:
+            raise ValueError("Route 'match' pattern cannot be empty")
+        parsed = urllib.parse.urlparse(self.upstream_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Route {self.name!r}: invalid upstream URL {self.upstream_url!r}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname
+        self.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+
+    def matches(self, model_name: str) -> bool:
+        if not model_name:
+            return False
+        if self.match == model_name:
+            return True
+        return fnmatch.fnmatchcase(model_name, self.match)
+
+    def rewrite_model(self, requested_model: str) -> str:
+        if not self.model or self.model == "{model}":
+            return requested_model
+        if "{suffix}" in self.model:
+            prefix = self.match.split("*", 1)[0]
+            suffix = requested_model[len(prefix):] if requested_model.startswith(prefix) else requested_model
+            return self.model.replace("{suffix}", suffix).replace("{model}", requested_model)
+        return self.model.replace("{model}", requested_model)
+
+    def build_path(self, incoming_path: str) -> str:
+        """Joins `self.base_path` + `incoming_path`, avoiding duplicate `/v1/v1` or `/openai/v1`."""
+        path = incoming_path
+        auto_strip = self.base_path.endswith("/v1") or self.base_path.endswith("/openai")
+        should_strip = auto_strip if self.strip_v1 is None else bool(self.strip_v1)
+        if should_strip and path.startswith("/v1/"):
+            path = path[3:]
+        elif should_strip and path == "/v1":
+            path = ""
+        full = f"{self.base_path}{path}"
+        return full if full.startswith("/") else "/" + full
+
+    def open_connection(self, timeout: float = 600.0) -> http.client.HTTPConnection:
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
+        return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+
+    def is_literal_alias(self) -> bool:
+        return bool(self.match) and not any(ch in self.match for ch in "*?[")
+
+    def public_info(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "match": self.match,
+            "upstream": self.upstream_url,
+            "model": self.model or "{model}",
+            "has_api_key": bool(self.api_key),
+        }
+
+
+def parse_route_spec(spec: str, *, name: str = "", environ: dict[str, str] | None = None) -> UpstreamRoute:
+    """Parses `match|upstream_url[|target_model[|api_key_or_$ENV]]`."""
+    parts = [p.strip() for p in spec.split("|")]
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise ValueError(
+            f"Route spec must be 'match|upstream_url[|target_model[|api_key]]', got {spec!r}"
+        )
+    match_pat = parts[0]
+    upstream_url = parts[1]
+    target_model = parts[2] if len(parts) >= 3 else ""
+    raw_key = parts[3] if len(parts) >= 4 else ""
+    api_key, missing_env = resolve_env_value(raw_key, environ=environ)
+    return UpstreamRoute(
+        match=match_pat,
+        upstream_url=upstream_url,
+        model=target_model,
+        api_key=api_key,
+        name=name or match_pat,
+        missing_env=missing_env,
+    )
+
+
+def parse_routes_json(raw: Any, *, environ: dict[str, str] | None = None) -> list[UpstreamRoute]:
+    """Parses a JSON list (or `{"routes": [...]}`) of route objects."""
+    if isinstance(raw, dict) and isinstance(raw.get("routes"), list):
+        items = raw["routes"]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError("Routes JSON must be a list of route objects (or {\"routes\": [...]})")
+    out: list[UpstreamRoute] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Route #{idx + 1} must be a JSON object")
+        match_pat = str(item.get("match") or item.get("pattern") or "").strip()
+        upstream_url = str(item.get("upstream") or item.get("url") or item.get("base_url") or "").strip()
+        if not match_pat or not upstream_url:
+            raise ValueError(f"Route #{idx + 1} requires 'match' and 'upstream'")
+        raw_key = str(item.get("api_key") or item.get("key") or "")
+        api_key, missing_env = resolve_env_value(raw_key, environ=environ)
+        extra_raw = item.get("extra_headers") or item.get("headers") or {}
+        extra_headers: dict[str, str] = {}
+        if isinstance(extra_raw, dict):
+            for hk, hv in extra_raw.items():
+                rv, _ = resolve_env_value(str(hv), environ=environ)
+                if rv:
+                    extra_headers[str(hk)] = rv
+        strip_v1 = item.get("strip_v1")
+        if strip_v1 is not None:
+            strip_v1 = bool(strip_v1)
+        out.append(UpstreamRoute(
+            match=match_pat,
+            upstream_url=upstream_url,
+            model=str(item.get("model") or item.get("target_model") or ""),
+            api_key=api_key,
+            name=str(item.get("name") or match_pat),
+            auth_header=str(item.get("auth_header") or "Authorization"),
+            extra_headers=extra_headers,
+            strip_v1=strip_v1,
+            missing_env=missing_env,
+        ))
+    return out
 
 LOGGED_PATHS = frozenset({
     "/v1/chat/completions",
@@ -138,6 +300,7 @@ def _has_tool_error_in_prompt(req_json: dict[str, Any]) -> bool:
 class ProxyState:
     upstream_url: str
     log_dir: Path
+    routes: list[UpstreamRoute] = field(default_factory=list)
     redact_patterns: list[re.Pattern[str]] = field(default_factory=list)
     user_keys: dict[str, str] = field(default_factory=dict)
     log_users: set[str] | None = None
@@ -166,6 +329,7 @@ class ProxyState:
         "tool_error_recoveries": 0,
         "upstream_errors": 0,
         "by_user": {},
+        "by_route": {},
     })
 
     def __post_init__(self) -> None:
@@ -177,6 +341,16 @@ class ProxyState:
         self.upstream_host = parsed.hostname
         self.upstream_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         self.upstream_base_path = parsed.path.rstrip("/")
+        # Belt-and-suspenders: redact any configured route API keys from logs even if echoed in errors.
+        for r in self.routes:
+            if len(r.api_key) >= 8:
+                self.redact_patterns.append(re.compile(re.escape(r.api_key)))
+
+    def match_route(self, model_name: str) -> UpstreamRoute | None:
+        for r in self.routes:
+            if r.matches(model_name):
+                return r
+        return None
 
     def open_upstream(self, timeout: float = 600.0) -> http.client.HTTPConnection:
         if self.upstream_scheme == "https":
@@ -288,6 +462,9 @@ class ProxyState:
             st["total_logged"] += 1
             by_user = st["by_user"]
             by_user[user_id] = int(by_user.get(user_id, 0)) + 1
+            route_name = str(record.get("route") or "default")
+            by_route = st.setdefault("by_route", {})
+            by_route[route_name] = int(by_route.get(route_name, 0)) + 1
             if record.get("stream"):
                 st["streaming"] += 1
             else:
@@ -470,14 +647,38 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return bytes(out)
             return b""
 
-        def _forward_headers(self, body_len: int) -> dict[str, str]:
+        def _forward_headers(
+            self,
+            body_len: int,
+            *,
+            route: UpstreamRoute | None = None,
+            force_identity: bool = False,
+        ) -> dict[str, str]:
             hdrs: dict[str, str] = {}
+            drop_auth = route is not None and bool(route.api_key)
+            custom_auth_lc = route.auth_header.lower() if route is not None else ""
+            extra_lc = {k.lower() for k in route.extra_headers} if route is not None else set()
             for k, v in self.headers.items():
-                if k.lower() in HOP_BY_HOP_HEADERS:
+                kl = k.lower()
+                if kl in HOP_BY_HOP_HEADERS or kl == "content-length":
                     continue
-                if k.lower() == "content-length":
+                if force_identity and kl == "accept-encoding":
+                    continue
+                if drop_auth and kl in ("authorization", "x-api-key", custom_auth_lc):
+                    continue
+                if kl in extra_lc:
                     continue
                 hdrs[k] = v
+            if force_identity:
+                hdrs["Accept-Encoding"] = "identity"
+            if route is not None:
+                if route.api_key:
+                    if route.auth_header.lower() == "authorization":
+                        hdrs["Authorization"] = f"Bearer {route.api_key}"
+                    else:
+                        hdrs[route.auth_header] = route.api_key
+                for hk, hv in route.extra_headers.items():
+                    hdrs[hk] = hv
             if body_len > 0 or self.command in ("POST", "PUT", "PATCH"):
                 hdrs["Content-Length"] = str(body_len)
             hdrs["Connection"] = "close"
@@ -488,6 +689,7 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 payload = {
                     **state.stats,
                     "upstream": state.upstream_url,
+                    "routes": [r.public_info() for r in state.routes],
                     "log_dir": str(state.log_dir),
                     "log_users_allowlist": sorted(state.log_users) if state.log_users is not None else None,
                     "ignore_users": sorted(state.ignore_users),
@@ -548,6 +750,38 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             except OSError:
                 pass
 
+        def _merge_route_models(self, raw_resp: bytes) -> bytes:
+            """Appends literal route aliases to GET /v1/models so OpenAI clients discover them."""
+            aliases = [r for r in state.routes if r.is_literal_alias()]
+            if not aliases:
+                return raw_resp
+            try:
+                obj = json.loads(raw_resp.decode("utf-8", errors="replace"))
+            except Exception:
+                return raw_resp
+            if not isinstance(obj, dict) or not isinstance(obj.get("data"), list):
+                return raw_resp
+            existing = {
+                str(item.get("id") or "")
+                for item in obj["data"]
+                if isinstance(item, dict)
+            }
+            now_ts = int(time.time())
+            changed = False
+            for r in aliases:
+                if r.match not in existing:
+                    obj["data"].append({
+                        "id": r.match,
+                        "object": "model",
+                        "created": now_ts,
+                        "owned_by": f"tsuki-route:{r.name}",
+                    })
+                    existing.add(r.match)
+                    changed = True
+            if not changed:
+                return raw_resp
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
         def _proxy(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             clean_path = parsed.path
@@ -556,10 +790,6 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 return
 
             body = self._read_request_body()
-            if self.command == "POST":
-                # Any POST is work for the model server: it keeps the nightly dream waiting.
-                state.begin_activity()
-                self._tsuki_counted = True
             is_chat_path = self.command == "POST" and clean_path in LOGGED_PATHS
             req_json: dict[str, Any] | None = None
             if is_chat_path and body:
@@ -570,21 +800,44 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 except Exception:
                     req_json = None
 
-            if is_chat_path and state.dreaming:
-                # The model server is busy with the dream or stopped for it: the client gets a
+            requested_model = str(req_json.get("model") or "") if isinstance(req_json, dict) else ""
+            route = state.match_route(requested_model) if is_chat_path else None
+
+            if self.command == "POST" and route is None:
+                # Any POST to the default local server keeps the nightly dream waiting.
+                # External routed calls do not touch the local GPU.
+                state.begin_activity()
+                self._tsuki_counted = True
+
+            if is_chat_path and state.dreaming and route is None:
+                # The local model server is busy with the dream or stopped for it: the client gets a
                 # normal answer saying so, at once. It is not logged: the model did not write it.
                 self._send_dreaming_reply(clean_path, req_json)
                 return
 
-            client_ip =self.client_address[0] if self.client_address else "unknown"
+            client_ip = self.client_address[0] if self.client_address else "unknown"
             user_id, user_source = state.resolve_user(self.headers, req_json, client_ip)
             should_log = is_chat_path and state.should_log_user(user_id)
             if is_chat_path and not should_log:
                 state.note_skipped()
 
-            upstream_path = f"{state.upstream_base_path}{self.path}"
-            if not upstream_path.startswith("/"):
-                upstream_path = "/" + upstream_path
+            fwd_body = body
+            routed_model: str | None = None
+            if route is not None:
+                upstream_url_used = route.upstream_url
+                upstream_path = route.build_path(self.path)
+                if req_json is not None:
+                    target_model = route.rewrite_model(requested_model)
+                    routed_model = target_model
+                    if target_model and target_model != requested_model:
+                        fwd_req = dict(req_json)
+                        fwd_req["model"] = target_model
+                        fwd_body = json.dumps(fwd_req, ensure_ascii=False).encode("utf-8")
+            else:
+                upstream_url_used = state.upstream_url
+                upstream_path = f"{state.upstream_base_path}{self.path}"
+                if not upstream_path.startswith("/"):
+                    upstream_path = "/" + upstream_path
 
             t0 = time.perf_counter()
             turn_id = uuid.uuid4().hex[:16]
@@ -593,13 +846,35 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 fp = _prompt_fingerprint(req_json)
                 retry_of = state.check_and_record_prompt(user_id, fp, turn_id)
 
+            is_models_path = self.command == "GET" and clean_path in ("/v1/models", "/models")
+            force_identity = is_chat_path or is_models_path
+
             conn: http.client.HTTPConnection | None = None
             try:
-                conn = state.open_upstream(timeout=600.0)
-                conn.request(self.command, upstream_path, body=body, headers=self._forward_headers(len(body)))
+                conn = route.open_connection(timeout=600.0) if route is not None else state.open_upstream(timeout=600.0)
+                conn.request(
+                    self.command,
+                    upstream_path,
+                    body=fwd_body,
+                    headers=self._forward_headers(len(fwd_body), route=route, force_identity=force_identity),
+                )
                 up_resp = conn.getresponse()
             except Exception as exc:
-                if state.dreaming:
+                if is_models_path and state.routes:
+                    # Even if local server is away/dreaming, expose configured route aliases on /v1/models.
+                    fallback = self._merge_route_models(b'{"object":"list","data":[]}')
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(fallback)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(fallback)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                if state.dreaming and route is None:
                     # The nightly dream may have stopped the model server to free the GPU.
                     code = 503
                     err_obj = {
@@ -676,9 +951,14 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                             total_ms=total_ms,
                             client_aborted=client_aborted,
                             retry_of=retry_of,
+                            upstream_url=upstream_url_used,
+                            route_name=route.name if route is not None else "default",
+                            routed_model=routed_model,
                         )
                 else:
                     raw_resp = up_resp.read()
+                    if is_models_path and status == 200 and state.routes:
+                        raw_resp = self._merge_route_models(raw_resp)
                     total_ms = (time.perf_counter() - t0) * 1000.0
                     self.send_response(status, up_resp.reason)
                     for k, v in up_resp.getheaders():
@@ -711,6 +991,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                             total_ms=total_ms,
                             client_aborted=client_aborted,
                             retry_of=retry_of,
+                            upstream_url=upstream_url_used,
+                            route_name=route.name if route is not None else "default",
+                            routed_model=routed_model,
                         )
             finally:
                 if conn is not None:
@@ -735,6 +1018,9 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             total_ms: float,
             client_aborted: bool,
             retry_of: str | None,
+            upstream_url: str = "",
+            route_name: str = "default",
+            routed_model: str | None = None,
         ) -> None:
             content = str(resp_dict.get("content") or "")
             reasoning = str(resp_dict.get("reasoning_content") or "")
@@ -760,6 +1046,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 "retry_of_id": retry_of,
                 "has_loop_suspect": loop_suspect,
                 "tool_error_in_prompt": tool_err_in_prompt,
+                "routed": route_name != "default",
+                "routed_model": routed_model,
             }
             record = {
                 "ts": _now_utc_iso(),
@@ -768,7 +1056,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
                 "user_source": user_source,
                 "client_ip": client_ip,
                 "path": clean_path,
-                "upstream": state.upstream_url,
+                "upstream": upstream_url or state.upstream_url,
+                "route": route_name,
                 "stream": stream,
                 "http_status": http_status,
                 "request": req_json,
@@ -777,6 +1066,8 @@ def _make_handler(state: ProxyState) -> type[BaseHTTPRequestHandler]:
             }
             out_path = state.append_record(user_id, record)
             flags = []
+            if route_name != "default":
+                flags.append(f"ROUTE={route_name}")
             if client_aborted:
                 flags.append("ABORT")
             if retry_of:
@@ -838,6 +1129,7 @@ def serve_proxy(
     user_keys: dict[str, str] | None = None,
     log_users: list[str] | None = None,
     ignore_users: list[str] | None = None,
+    routes: list[UpstreamRoute] | None = None,
     settings: Any = None,
     dream_now: bool = False,
 ) -> None:
@@ -854,9 +1146,11 @@ def serve_proxy(
     patterns = [re.compile(p) for p in (redact or []) if p]
     allow_set = {_sanitize_user(u) for u in log_users if u.strip()} if log_users else None
     ignore_set = {_sanitize_user(u) for u in (ignore_users or []) if u.strip()}
+    route_list = list(routes or [])
     state = ProxyState(
         upstream_url=upstream,
         log_dir=Path(log_dir).resolve(),
+        routes=route_list,
         redact_patterns=patterns,
         user_keys=dict(user_keys or {}),
         log_users=allow_set,
@@ -870,7 +1164,11 @@ def serve_proxy(
 
         dreamer = NightDreamer(settings, state)  # also checks TSUKI_DREAM_AT before the port is opened
     server = ReusableThreadingHTTPServer((host, port), _make_handler(state))
-    print(f"[tsuki-proxy] Listening on http://{host}:{port} -> upstream {upstream}", flush=True)
+    print(f"[tsuki-proxy] Listening on http://{host}:{port} -> default upstream {upstream}", flush=True)
+    for r in route_list:
+        key_state = "key=set" if r.api_key else (f"key=MISSING(${r.missing_env})" if r.missing_env else "key=passthrough")
+        tgt = r.model or "{model}"
+        print(f"[tsuki-proxy] Route [{r.name}] model='{r.match}' -> {r.upstream_url} (model={tgt}, {key_state})", flush=True)
     print(f"[tsuki-proxy] Waking logs -> {state.log_dir}/<user>/YYYY-MM-DD.jsonl", flush=True)
     print(f"[tsuki-proxy] User tag    -> Authorization: Bearer tsuki-<name> (or Open WebUI header / client IP)", flush=True)
     if allow_set is not None:

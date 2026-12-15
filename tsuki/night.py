@@ -37,6 +37,8 @@ KNOWN_KEYS = (
     "TSUKI_USER_KEYS",
     "TSUKI_LOG_USERS",
     "TSUKI_IGNORE_USERS",
+    "TSUKI_ROUTES",
+    "TSUKI_ROUTES_FILE",
     "TSUKI_DREAM_AT",
     "TSUKI_IDLE_MINS",
     "TSUKI_DREAM_WINDOW_HOURS",
@@ -57,6 +59,7 @@ class Settings:
     user_keys: dict[str, str] = field(default_factory=dict)  # TSUKI_USER_KEYS  key=user,key=user
     log_users: list[str] = field(default_factory=list)       # TSUKI_LOG_USERS  a,b
     ignore_users: list[str] = field(default_factory=list)    # TSUKI_IGNORE_USERS
+    routes: list[Any] = field(default_factory=list)          # TSUKI_ROUTES_FILE / TSUKI_ROUTES / TSUKI_ROUTE_*
     dream_at: str = "00:00"                  # TSUKI_DREAM_AT  HH:MM or off
     idle_mins: float = 20.0                  # TSUKI_IDLE_MINS
     window_hours: float = 2.0                # TSUKI_DREAM_WINDOW_HOURS (start window only; a running dream always finishes)
@@ -119,9 +122,15 @@ def load_settings(explicit: str | os.PathLike[str] | None = None, environ: dict[
         # utf-8-sig: Windows editors and PowerShell like to put a BOM in front.
         s.file_vars = parse_env_text(path.read_bytes().decode("utf-8-sig"), path.name)
         s.source = path.resolve()
-        unknown = sorted(k for k in s.file_vars if k.startswith("TSUKI_") and k not in KNOWN_KEYS and k != "TSUKI_ENV_FILE")
+        unknown = sorted(
+            k for k in s.file_vars
+            if k.startswith("TSUKI_")
+            and k not in KNOWN_KEYS
+            and k != "TSUKI_ENV_FILE"
+            and not k.startswith("TSUKI_ROUTE_")
+        )
         if unknown:
-            raise ValueError(f"{path.name}: unknown setting(s) {', '.join(unknown)} (known: {', '.join(KNOWN_KEYS)})")
+            raise ValueError(f"{path.name}: unknown setting(s) {', '.join(unknown)} (known: {', '.join(KNOWN_KEYS)}, TSUKI_ROUTE_<NAME>)")
 
     def get(key: str) -> str | None:
         v = env.get(key)
@@ -165,6 +174,44 @@ def load_settings(explicit: str | os.PathLike[str] | None = None, environ: dict[
         s.extra_args = _split_args(v)
     if (v := get("TSUKI_SLEEP_COMMAND")) is not None:
         s.command = _split_args(v)
+
+    # Multi-upstream model routes (TSUKI_ROUTES_FILE, TSUKI_ROUTES, TSUKI_ROUTE_<NAME>)
+    merged_env = {**s.file_vars, **env}
+    route_keys: list[str] = [k for k in s.file_vars if k.startswith("TSUKI_ROUTE_")]
+    for k in sorted(env):
+        if k.startswith("TSUKI_ROUTE_") and k not in s.file_vars:
+            route_keys.append(k)
+    routes_file_val = get("TSUKI_ROUTES_FILE")
+    routes_inline_val = get("TSUKI_ROUTES")
+    if routes_file_val or routes_inline_val or route_keys:
+        from .proxy import parse_route_spec, parse_routes_json
+
+        if routes_file_val:
+            rf = Path(routes_file_val)
+            if not rf.is_absolute():
+                base_dir = s.source.parent if s.source is not None else REPO_ROOT
+                rf = (base_dir / rf) if (base_dir / rf).exists() else (Path.cwd() / rf)
+            if not rf.is_file():
+                raise FileNotFoundError(f"TSUKI_ROUTES_FILE: routes file not found: {rf}")
+            raw_obj = json.loads(rf.read_bytes().decode("utf-8-sig"))
+            s.routes.extend(parse_routes_json(raw_obj, environ=merged_env))
+
+        if routes_inline_val:
+            if routes_inline_val.lstrip().startswith(("[", "{")):
+                s.routes.extend(parse_routes_json(json.loads(routes_inline_val), environ=merged_env))
+            else:
+                for item in routes_inline_val.split(";"):
+                    item = item.strip()
+                    if item:
+                        s.routes.append(parse_route_spec(item, environ=merged_env))
+
+        for rk in route_keys:
+            rv = get(rk)
+            if not rv:
+                continue
+            rname = rk[len("TSUKI_ROUTE_"):].strip().lower() or rk.lower()
+            s.routes.append(parse_route_spec(rv, name=rname, environ=merged_env))
+
     return s
 
 

@@ -271,9 +271,11 @@ All settings are `TSUKI_*` variables in `tsuki.env` in the Tsuki folder (the ins
 | `TSUKI_USER_KEYS` | none | `KEY=USER,KEY=USER`: files the conversations of the client using API key `KEY` under `USER`. |
 | `TSUKI_LOG_USERS` | everyone | Comma-separated users to log; nobody else is logged. |
 | `TSUKI_IGNORE_USERS` | none | Comma-separated users that are never logged. |
+| `TSUKI_ROUTE_<NAME>` | none | Optional multi-upstream route: `<match>\|<upstream_url>\|<target_model>\|<api_key_or_$ENV>`. Requests whose `"model"` matches are forwarded there (and logged for overnight learning); everything else goes to `TSUKI_SERVER`. |
+| `TSUKI_ROUTES_FILE` | none | Path to a JSON file of route objects (`match`, `upstream`, `model`, `api_key`, optional `auth_header`/`extra_headers`). |
 | `TSUKI_DREAM_AT` | `00:00` | Local time (`HH:MM`) from which the nightly dream may start. `off` turns it off. |
 | `TSUKI_IDLE_MINS` | `20` | Minutes without a request before the dream starts. |
-| `TSUKI_DREAM_WINDOW_HOURS` | `6` | How long after `TSUKI_DREAM_AT` the proxy keeps waiting for a quiet moment. After that the night is skipped. |
+| `TSUKI_DREAM_WINDOW_HOURS` | `2` | How long after `TSUKI_DREAM_AT` the proxy keeps waiting for a quiet moment to start. After that the night is skipped. |
 | `TSUKI_DREAM_REPLY` | an English sentence | What chat clients are told while a dream runs. |
 | `TSUKI_MODEL` / `TSUKI_MODEL_DIR` | Qwen4-35B-A3B in `../smalltide/models/` | Model name on the server and model folder for the dream. |
 | `TSUKI_SLEEP_ARGS` | none | Extra options for the nightly `tsuki sleep`. |
@@ -283,7 +285,13 @@ All settings are `TSUKI_*` variables in `tsuki.env` in the Tsuki folder (the ins
 TSUKI_PROXY_LISTEN=127.0.0.1:9000
 TSUKI_SERVER=http://127.0.0.1:8002
 TSUKI_DREAM_AT=02:30
+
+# Optional: route smarter external models through the proxy so Tsuki logs and learns from them too
+TSUKI_ROUTE_SMART=smart|https://openrouter.ai/api/v1|anthropic/claude-sonnet-4|$OPENROUTER_API_KEY
+TSUKI_ROUTE_DEEPSEEK=deepseek-*|https://api.deepseek.com||$DEEPSEEK_API_KEY
 ```
+
+- **Multi-upstream routing:** Routes match the OpenAI `"model"` field by exact alias (`smart`) or glob (`deepseek-*`, `gemini/*` with `{suffix}` model rewriting). Route API keys resolve `$ENV_VAR` / `env:ENV_VAR`, are never exposed in logs or `/tsuki/stats`, and are automatically redacted if echoed in errors. Literal aliases are merged into `GET /v1/models`, and external routes keep working even while the local GPU is dreaming.
 
 - **Order of precedence:** an environment variable of the same name wins over `tsuki.env`, and an option on the proxy's command line (`python -m tsuki proxy --help`) wins over both.
 - **The default is open to your local network.** With `0.0.0.0`, any machine that can reach this PC can use the model through the proxy, and those conversations are logged too. The proxy does not ask for a password: API keys only decide whose log a conversation goes into. Set `TSUKI_PROXY_LISTEN=127.0.0.1:8000` unless other machines are meant to connect.
@@ -333,7 +341,9 @@ Provide a JSONL file where each line is a scored completion grouped by `task_id`
 {"task_id": "t1", "messages": [{"role": "user", "content": "Write fizzbuzz in Rust."}], "content": "broken code", "passed": false, "reward": 0.0}
 ```
 
-Optional fields per row: `"tools"` (OpenAI tool schemas), `"reasoning_content"` (thinking trace), `"tool_calls"` (OpenAI tool call array), and `"finish_reason"` (rows with `"finish_reason": "length"` are automatically filtered out). Nested `{"task_id": "t1", "messages": [...], "samples": [...]}` format is also supported.
+Optional fields per row: `"tools"` (OpenAI tool schemas), `"reasoning_content"` (thinking trace), `"tool_calls"` (OpenAI tool call array), `"finish_reason"` (rows with `"finish_reason": "length"` are automatically filtered out), and optional process/step-level credit assignment (`"step_advantages": [{"text": "...", "advantage": 1.0}]`, `"span_advantages": [{"start_char": 0, "end_char": 120, "advantage": -0.8}]`, or `"token_advantages": [...]`). Nested `{"task_id": "t1", "messages": [...], "samples": [...]}` format is also supported.
+
+> **Inkling-2-Mini default RSI mode:** On Inkling-2-Mini, `tsuki dream` and `tsuki sleep` enable all **108 low-VRAM targets** by default (`wo_ud`, `gate_attn`, 24 `mlp.gate` MoE routers, and 36 Loop Core `controllers.mlp.{down,gain,forget}` matrices; `+688 MiB` peak extra VRAM, 0% serving slowdown) with gentle high-volume defaults (`--step-scale 0.45`, `--ridge-mult 0.75`, `--max-block-share 0.45`, `--max-can-kl 0.0010`). Pass `--no-rsi-targets` for the faster 48-target baseline.
 
 Run a single-pass full-40L closed-form dream directly on your file:
 

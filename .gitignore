@@ -13,6 +13,7 @@ tasks/distilled_waking.jsonl
 
 # Machine-local settings (copied from tsuki.env.example by the installer)
 /tsuki.env
+/tsuki.routes.json
 
 # Python
 __pycache__/

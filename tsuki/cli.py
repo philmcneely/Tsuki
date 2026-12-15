@@ -12,7 +12,7 @@ from .dreams import distill_waking_logs
 from .gate import evaluate_server
 from .overlay import OverlayStore
 from .night import load_settings, parse_dream_at
-from .proxy import serve_proxy
+from .proxy import parse_route_spec, parse_routes_json, serve_proxy
 from .rollout import collect_rollouts, load_tasks
 from .sleep import run_sleep_cycle
 from .trainers import train_hf_peft_grpo, train_inkling2_grpo
@@ -96,6 +96,8 @@ def main(argv: list[str] | None = None) -> None:
     p_proxy.add_argument("--user-key", action="append", default=[], help="Map exact API key to user: KEY=USER (TSUKI_USER_KEYS; repeatable)")
     p_proxy.add_argument("--log-users", action="append", default=[], help="Only log these users (TSUKI_LOG_USERS; comma-separated or repeatable)")
     p_proxy.add_argument("--ignore-users", action="append", default=[], help="Never log these users (TSUKI_IGNORE_USERS; comma-separated or repeatable)")
+    p_proxy.add_argument("--route", action="append", default=[], help="Route model to another upstream: match|url[|target_model[|api_key_or_$ENV]] (repeatable)")
+    p_proxy.add_argument("--routes-file", default=None, help="JSON file of model routes (TSUKI_ROUTES_FILE)")
     p_proxy.add_argument("--dream-at", default=None, help="Start of the nightly dream, HH:MM local time, or off (TSUKI_DREAM_AT, default 00:00)")
     p_proxy.add_argument("--idle-mins", type=float, default=None, help="Minutes without a request before the dream starts (TSUKI_IDLE_MINS, default 20)")
     p_proxy.add_argument("--dream-now", action="store_true", help="Start one dream right away, whatever the time and traffic, then keep the nightly timer")
@@ -145,6 +147,15 @@ def main(argv: list[str] | None = None) -> None:
                 st.dream_at = args.dream_at
             if args.idle_mins is not None:
                 st.idle_mins = args.idle_mins
+            cli_routes = []
+            if args.routes_file:
+                rf = Path(args.routes_file)
+                if not rf.is_file():
+                    raise FileNotFoundError(f"--routes-file: routes file not found: {rf}")
+                cli_routes.extend(parse_routes_json(json.loads(rf.read_bytes().decode("utf-8-sig"))))
+            for spec in args.route:
+                cli_routes.append(parse_route_spec(spec))
+            all_routes = cli_routes + list(st.routes)
             parse_dream_at(st.dream_at)
         except (ValueError, FileNotFoundError) as exc:
             raise SystemExit(f"[tsuki-proxy] {exc}") from None
@@ -156,6 +167,7 @@ def main(argv: list[str] | None = None) -> None:
             user_keys={**st.user_keys, **_parse_user_keys(args.user_key)},
             log_users=(st.log_users + _parse_csv(args.log_users)) or None,
             ignore_users=st.ignore_users + _parse_csv(args.ignore_users),
+            routes=all_routes,
             settings=st,
             dream_now=args.dream_now,
         )

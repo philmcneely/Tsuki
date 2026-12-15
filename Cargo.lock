@@ -173,14 +173,14 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smalltide-backend-cpu"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "smalltide-core",
 ]
 
 [[package]]
 name = "smalltide-backend-cuda"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "libloading",
  "smalltide-core",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-backend-hip"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "libloading",
  "smalltide-core",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-cli"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "png",
  "serde",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-core"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "thiserror",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-io"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-model-glm5"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-model-inkling2"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "smalltide-core",
  "smalltide-io",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-model-qwen4"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-tide"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "tsuki"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",

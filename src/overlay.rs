@@ -28,6 +28,10 @@ pub enum TargetRole {
     WoUd,
     GateAttn,
     Router,
+    /// Inkling-2-Mini Loop Core MLP controller projections (`controllers.mlp.{down,gain,forget}_weight`).
+    CtrlMlpDown,
+    CtrlMlpGain,
+    CtrlMlpForget,
     Qwen4AttnOut,
     Qwen4SharedDown,
     /// Experimental (`--attn-value-targets`): `self_attn.v_proj` of a Qwen4 QSA layer.

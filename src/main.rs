@@ -25,13 +25,18 @@ use dream_qwen4::{is_qwen4_model_dir, run_dream_qwen4, run_dream_qwen4_hosted};
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8001";
 
 fn run_dream_auto(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if !is_qwen4_model_dir(&args.model_dir) {
-        return run_dream(args);
-    }
+    let is_qwen4 = is_qwen4_model_dir(&args.model_dir);
+    let run_standalone = |a: &DreamArgs| -> Result<(), Box<dyn std::error::Error>> {
+        if is_qwen4 {
+            run_dream_qwen4(a)
+        } else {
+            run_dream(a)
+        }
+    };
     let server_arg = args.server.as_deref().map(str::trim).unwrap_or("");
     if server_arg.eq_ignore_ascii_case("none") || server_arg.eq_ignore_ascii_case("off") {
         // No server is looked at: dream in this process and leave everything else alone.
-        return run_dream_qwen4(args);
+        return run_standalone(args);
     }
     let explicit = !server_arg.is_empty() && !server_arg.eq_ignore_ascii_case("auto");
     let url = if explicit {
@@ -42,21 +47,23 @@ fn run_dream_auto(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string())
     };
-    // A server started with `tsuki serve` can run the dream on its own engine.
-    match probe_dream_host(&url) {
-        Some(server_model) if explicit || same_path(&server_model, &args.model_dir) => {
-            return dream_on_server(&url, args);
+    // A server started with `tsuki serve` can run Qwen4 dreams on its own engine.
+    if is_qwen4 {
+        match probe_dream_host(&url) {
+            Some(server_model) if explicit || same_path(&server_model, &args.model_dir) => {
+                return dream_on_server(&url, args);
+            }
+            Some(server_model) => eprintln!(
+                "[tsuki] {url} can host dreams but serves another model ({}); dreaming standalone.",
+                server_model.display()
+            ),
+            None => {}
         }
-        Some(server_model) => eprintln!(
-            "[tsuki] {url} can host dreams but serves another model ({}); dreaming standalone.",
-            server_model.display()
-        ),
-        None => {}
     }
     // Standalone: the dream loads the model in this process. If a server holds the GPU and there is
     // no room next to it, the server makes way for the dream and is started again afterwards.
     let stopped = stop_server_for_dream(&url, args)?;
-    let result = run_dream_qwen4(args);
+    let result = run_standalone(args);
     if let Some(srv) = stopped {
         if let Err(e) = server_ctl::restart_server(&srv, 600) {
             eprintln!("[tsuki] WARNING: {e}");
@@ -477,6 +484,9 @@ fn default_dream_args() -> DreamArgs {
         relay_check_layers: Vec::new(),
         nvfp4_slots: None,
         mxfp8_slots: None,
+        router_targets: false,
+        loop_ctrl_targets: false,
+        ridge_mult: 0.0,
         attn_value_targets: false,
         value_check: 0,
         expert_vram_mb: 0,
@@ -493,6 +503,11 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut args = default_dream_args();
     let mut base_eval_explicit = false;
     let mut spine_first = false;
+    let mut max_block_share_explicit = false;
+    let mut step_scale_explicit = false;
+    let mut ridge_mult_explicit = false;
+    let mut max_can_kl_explicit = false;
+    let mut rsi_override: Option<bool> = None;
     let mut i = 0;
     while i < raw.len() {
         let k = raw[i].as_str();
@@ -508,17 +523,17 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --replay-opsd <JSONL>   Prior-night experience replay OPSD JSONL\n  \
                        --hybrid-rlvr           Combine BOTH --opsd-tasks and --rollouts in one Dream\n  \
                        --opsd-weight <F>       Relative weight for OPSD episodes (default: 1.0)\n  \
-                       --base-eval <JSON>      Base eval JSON (default for Qwen4: canaries/broad50_base_eval.json)\n  \
-                       --tasks <JSONL>         Task definitions JSONL matching base-eval\n  \
+                       --base-eval <JSON>      Base eval JSON (default: broad50 canaries if present)\n  \
+                       --tasks <JSONL>         Task definitions JSONL matching legacy base-eval\n  \
                        --out-overlay, --out <PATH>  Output SmallTide overlay.safetensors\n  \
                        --rank <N>              LoRA/Woodbury rank per night (default: 16)\n  \
                        --max-stacked-rank <N>  Cumulative rank cap across nights via SVD (default: 128 = <=64MB, 0=uncapped)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
-                       --canary-ref-base       (Qwen4, with --init-overlay) canary references from the base weights, so\n  \
+                       --canary-ref-base       (With --init-overlay) canary references from the base weights, so\n  \
                                                the KL ceiling bounds the total drift from the base\n  \
-                       --max-live-can-kl <F>   (Qwen4) also reject a step whose live-route canary KL exceeds F (default: 0 = off)\n  \
-                       --step-scale <F>        (Qwen4) take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
+                       --max-live-can-kl <F>   Also reject a step whose live-route canary KL excess exceeds F (default: 0 = off)\n  \
+                       --step-scale <F>        Take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
                        --coda-only             Update only Coda L18..L23 (default: all 24 physical layers)\n  \
                        --routes <MODE>         auto|frozen|live: replay the reference Top-8 expert sets in\n  \
                                                probes + KL guard (auto = frozen unless --coda-only)\n  \
@@ -536,6 +551,12 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --relay-chunk <N>       Backward (relay) chunk rows during Stage 2B (default: same as the\n  \
                                                forward chunk; 256 on Inkling-2)\n  \
                        --relay-check <N>       Finite-difference check of the relay on N trajectories, then exit\n  \
+                       --router-targets        (Inkling) also update all 24 MoE routers (mlp.gate.weight, ~+18 MiB VRAM)\n  \
+                       --loop-ctrl-targets     (Inkling) also update 36 Loop Core MLP controllers (controllers.mlp.*, ~+28 MiB VRAM)\n  \
+                       --ridge-mult <F>        Woodbury ridge multiplier lambda = F * mean_diag(G) (default: 0.25 Inkling / 0.05 Qwen4)\n  \
+                       --rsi-targets           High-volume pretrain/SFT-style RSI preset (default ON for Inkling-2-Mini; opt-in for Qwen4):\n  \
+                                               router + loop-ctrl targets, step_scale=0.45, ridge_mult=0.75, max_block_share=0.45, max_can_kl=0.0010\n  \
+                       --no-rsi-targets        Disable RSI preset on Inkling-2-Mini (fast 48-target baseline)\n  \
                        --attn-value-targets    (Qwen4, experimental, default off) also update self_attn.v_proj of\n  \
                                                the 10 QSA layers: v_proj is solved first, o_proj on the residual\n  \
                        --value-check <N>       With --attn-value-targets: numeric check of the v_proj update on N\n  \
@@ -549,10 +570,10 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                                fetches per token on small GPUs, about +0.2 GiB VRAM per 256 rows\n  \
                        --dense <auto|fp8|bf16> (Qwen4 standalone) dense-weight precision while dreaming (default: auto =\n  \
                                                BF16 when the whole model fits in VRAM, else FP8, which is 2.2 GiB smaller)\n  \
-                       --stop-server           (Qwen4) always stop the model server on this machine for the dream and\n  \
+                       --stop-server           Always stop the model server on this machine for the dream and\n  \
                                                start it again afterwards (default: only a SmallTide server, and only\n  \
                                                when the GPU cannot hold the dream next to it)\n  \
-                       --keep-server           (Qwen4) never stop the model server\n  \
+                       --keep-server           Never stop the model server\n  \
                        --server <URL|auto|none> (Qwen4) Dream on a running `tsuki serve` server's own engine\n  \
                                                (shared weights + expert pool + pager, ~0.25 GiB extra). auto (default):\n  \
                                                use TSUKI_SERVER or http://127.0.0.1:8001 if it serves this model,\n  \
@@ -582,7 +603,14 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--canary-ref-base" => args.canary_ref_base = true,
             "--max-live-can-kl" => args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
-            "--step-scale" => args.step_scale = next_arg(raw, &mut i, k).parse()?,
+            "--step-scale" => {
+                args.step_scale = next_arg(raw, &mut i, k).parse()?;
+                step_scale_explicit = true;
+            }
+            "--ridge-mult" => {
+                args.ridge_mult = next_arg(raw, &mut i, k).parse()?;
+                ridge_mult_explicit = true;
+            }
             "--rank" => args.rank = next_arg(raw, &mut i, k).parse()?,
             "--max-stacked-rank" => args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--r0" => args.r0 = next_arg(raw, &mut i, k).parse()?,
@@ -594,12 +622,19 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--routes" => args.routes = next_arg(raw, &mut i, k),
             "--route-ab" => args.route_ab = true,
             "--coda-kl-cap" => args.coda_kl_cap = next_arg(raw, &mut i, k).parse()?,
-            "--max-block-share" => args.max_block_share = next_arg(raw, &mut i, k).parse()?,
+            "--max-block-share" => {
+                args.max_block_share = next_arg(raw, &mut i, k).parse()?;
+                max_block_share_explicit = true;
+            }
             "--kl-floor-credit" => args.kl_floor_credit = next_arg(raw, &mut i, k).parse()?,
             "--export-placebo" => args.placebo_scale = next_arg(raw, &mut i, k).parse()?,
             "--critic-kappa" => args.critic_kappa = next_arg(raw, &mut i, k).parse()?,
             "--relay" => args.relay = next_arg(raw, &mut i, k),
             "--relay-chunk" => args.relay_chunk = next_arg(raw, &mut i, k).parse()?,
+            "--router-targets" => args.router_targets = true,
+            "--loop-ctrl-targets" => args.loop_ctrl_targets = true,
+            "--rsi-targets" => rsi_override = Some(true),
+            "--no-rsi-targets" => rsi_override = Some(false),
             "--attn-value-targets" => args.attn_value_targets = true,
             "--value-check" => args.value_check = next_arg(raw, &mut i, k).parse()?,
             "--expert-vram-mb" => args.expert_vram_mb = next_arg(raw, &mut i, k).parse()?,
@@ -619,7 +654,10 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     .map(|x| x.trim().parse::<usize>())
                     .collect::<Result<Vec<_>, _>>()?
             }
-            "--max-can-kl" => args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
+            "--max-can-kl" => {
+                args.max_can_kl = next_arg(raw, &mut i, k).parse()?;
+                max_can_kl_explicit = true;
+            }
             "--entropy-alpha" => args.entropy_alpha = next_arg(raw, &mut i, k).parse()?,
             "--max-seq-len" => args.max_seq_len = next_arg(raw, &mut i, k).parse()?,
             "--nvfp4-slots" => args.nvfp4_slots = Some(next_arg(raw, &mut i, k).parse()?),
@@ -628,15 +666,48 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
         i += 1;
     }
-    if !base_eval_explicit && dream_qwen4::is_qwen4_model_dir(&args.model_dir) {
-        if let Some(p) = [
-            "canaries/broad50_base_eval.json",
-            "data/canaries/broad50_base_eval.json",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        {
+    let is_qwen4 = dream_qwen4::is_qwen4_model_dir(&args.model_dir);
+    let rsi_mode = match rsi_override {
+        Some(v) => v,
+        None => !is_qwen4 && !args.coda_only && !args.dense_fp8 && args.relay != "off",
+    };
+    if rsi_mode {
+        // Pretrain/SFT-like high-volume defaults: extra targets (default ON for Inkling-2-Mini),
+        // stronger ridge damping for single-prompt quirks (ridge_mult=0.75), gentler per-round step
+        // (step_scale=0.45 -> ~3.2x smaller KL per round), spread KL across blocks (max_block_share=0.45),
+        // and tighter per-round KL ceiling.
+        if is_qwen4 {
+            args.attn_value_targets = true;
+        } else {
+            args.router_targets = true;
+            args.loop_ctrl_targets = true;
+        }
+        if !max_block_share_explicit {
+            args.max_block_share = 0.45;
+        }
+        if !step_scale_explicit {
+            args.step_scale = 0.45;
+        }
+        if !ridge_mult_explicit {
+            args.ridge_mult = 0.75;
+        }
+        if !max_can_kl_explicit && args.max_can_kl > 0.0010 {
+            args.max_can_kl = 0.0010;
+        }
+    }
+    if !base_eval_explicit {
+        if is_qwen4 {
+            if let Some(p) = [
+                "canaries/broad50_base_eval.json",
+                "data/canaries/broad50_base_eval.json",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            {
+                args.base_eval_json = p;
+            }
+        } else if let Some(p) = dream::default_inkling_canaries_path() {
             args.base_eval_json = p;
         }
     }
@@ -701,20 +772,6 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     };
     if qwen4_default.exists() {
         dream_args.model_dir = qwen4_default;
-        dream_args.out_overlay = PathBuf::from("overlays/qwen4_nightly/overlay.safetensors");
-        dream_args.relay_chunk = 64;
-        dream_args.max_can_kl = 0.0015;
-        for cand in [
-            PathBuf::from("canaries/broad50_base_eval.json"),
-            PathBuf::from("data/canaries/broad50_base_eval.json"),
-        ] {
-            if cand.exists() {
-                dream_args.base_eval_json = cand;
-                break;
-            }
-        }
-        distill_args.self_distill_cfg.model = "qwen4-35b-a3b".into();
-        collect_args.model = "qwen4-35b-a3b".into();
     }
     let mut seed_tasks: Vec<PathBuf> = vec![PathBuf::from("tasks/night1_hard_coding_tool.jsonl")];
     let mut use_distill = true;
@@ -726,7 +783,14 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut reload_server = true;
     let mut idle_mins = 0.0f64;
     let mut dry_run = false;
+    let mut model_explicit = false;
+    let mut out_overlay_explicit = false;
+    let mut max_can_kl_explicit = false;
+    let mut step_scale_explicit = false;
+    let mut ridge_mult_explicit = false;
+    let mut rsi_override: Option<bool> = None;
     let mut base_eval_explicit = false;
+    let mut overlays_root_override: Option<PathBuf> = None;
     let replay_path = PathBuf::from("data/replay_opsd.jsonl");
 
     let mut i = 0;
@@ -738,15 +802,15 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                     "tsuki sleep — Pure-Rust End-to-End Overnight Cycle (idle-check -> self-distill -> dream -> gate -> promote)\n\n\
                      Options:\n  \
                        --base-url <URL>        Live inference server URL (default: http://127.0.0.1:8001)\n  \
-                       --model <NAME>          Served model name for self-distill/collect (default: qwen4-35b-a3b)\n  \
+                       --model <NAME>          Served model name for self-distill/collect (auto from --model-dir)\n  \
                        --model-dir <DIR>       Model checkpoint dir (default: Qwen4-35B-A3B-NVFP4; auto-detects Inkling/Qwen4)\n  \
                        --log-dir <DIR>         Waking logs dir (default: data/waking_logs)\n  \
                        --max-dreams <N>        Max distilled waking episodes (default: 96)\n  \
-                       --max-can-kl <F>        Hard Canary KL budget (default: 0.0015 for Qwen4)\n  \
-                       --base-eval <JSON>      Canary reference JSON (default: canaries/broad50_base_eval.json if present)\n  \
-                       --step-scale <F>        (Qwen4) take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
-                       --canary-ref-base       (Qwen4, with active overlay) canary references from the base weights\n  \
-                       --max-live-can-kl <F>   (Qwen4) reject a step whose live-route canary KL exceeds F (default: 0 = off)\n  \
+                       --max-can-kl <F>        Hard Canary KL budget (default: 0.0015)\n  \
+                       --base-eval <JSON>      Canary reference JSON (default: broad50 canaries if present)\n  \
+                       --step-scale <F>        Take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
+                       --canary-ref-base       (With active overlay) canary references from the base weights\n  \
+                       --max-live-can-kl <F>   Reject a step whose live-route canary KL excess exceeds F (default: 0 = off)\n  \
                        --seed-tasks <JSONL>    Seed RLVR tasks JSONL (repeatable)\n  \
                        --opsd                  Dream directly via Hindsight OPSD on self-distilled waking logs\n  \
                        --hybrid                Combine BOTH waking OPSD and RLVR rollouts in one Dream\n  \
@@ -759,6 +823,7 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --group-size, -G <N>    Rollouts per task (default: 4)\n  \
                        --concurrency <N>       Parallel rollout threads (default: 2)\n  \
                        --out-overlay <PATH>    Output candidate overlay.safetensors\n  \
+                       --overlays-root <DIR>   Overlay store root (default: overlays for Qwen4, overlays/inkling2 for Inkling-2-Mini)\n  \
                        --dry-run               Distill only and print plan without running GPU"
                 );
                 return Ok(());
@@ -772,19 +837,34 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 let m = next_arg(raw, &mut i, k);
                 collect_args.model = m.clone();
                 distill_args.self_distill_cfg.model = m;
+                model_explicit = true;
             }
             "--model-dir" => dream_args.model_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--log-dir" => distill_args.waking_log_dir = PathBuf::from(next_arg(raw, &mut i, k)),
             "--max-dreams" => distill_args.max_tasks = next_arg(raw, &mut i, k).parse()?,
-            "--max-can-kl" => dream_args.max_can_kl = next_arg(raw, &mut i, k).parse()?,
+            "--max-can-kl" => {
+                dream_args.max_can_kl = next_arg(raw, &mut i, k).parse()?;
+                max_can_kl_explicit = true;
+            }
             "--base-eval" => {
                 dream_args.base_eval_json = PathBuf::from(next_arg(raw, &mut i, k));
                 base_eval_explicit = true;
             }
-            "--step-scale" => dream_args.step_scale = next_arg(raw, &mut i, k).parse()?,
+            "--step-scale" => {
+                dream_args.step_scale = next_arg(raw, &mut i, k).parse()?;
+                step_scale_explicit = true;
+            }
+            "--ridge-mult" => {
+                dream_args.ridge_mult = next_arg(raw, &mut i, k).parse()?;
+                ridge_mult_explicit = true;
+            }
             "--canary-ref-base" => dream_args.canary_ref_base = true,
             "--max-live-can-kl" => dream_args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--max-stacked-rank" => dream_args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
+            "--router-targets" => dream_args.router_targets = true,
+            "--loop-ctrl-targets" => dream_args.loop_ctrl_targets = true,
+            "--rsi-targets" => rsi_override = Some(true),
+            "--no-rsi-targets" => rsi_override = Some(false),
             "--seed-tasks" => seed_tasks.push(PathBuf::from(next_arg(raw, &mut i, k))),
             "--opsd" => opsd_mode = true,
             "--hybrid" => {
@@ -805,22 +885,69 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 collect_args.concurrency = c;
                 distill_args.self_distill_cfg.concurrency = c;
             }
-            "--out-overlay" => dream_args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
+            "--out-overlay" => {
+                dream_args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k));
+                out_overlay_explicit = true;
+            }
+            "--overlays-root" => overlays_root_override = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--dry-run" => dry_run = true,
             other => return Err(format!("Unknown sleep option: {other}").into()),
         }
         i += 1;
     }
 
-    if !base_eval_explicit && dream_qwen4::is_qwen4_model_dir(&dream_args.model_dir) {
-        if let Some(p) = [
-            "canaries/broad50_base_eval.json",
-            "data/canaries/broad50_base_eval.json",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        {
+    // Apply identical nightly RL settings to BOTH Qwen4 and Inkling-2-Mini; Inkling-2-Mini defaults to RSI mode.
+    let is_qwen4 = dream_qwen4::is_qwen4_model_dir(&dream_args.model_dir);
+    let rsi_mode = match rsi_override {
+        Some(v) => v,
+        None => !is_qwen4 && !dream_args.coda_only && !dream_args.dense_fp8 && dream_args.relay != "off",
+    };
+    if !max_can_kl_explicit {
+        dream_args.max_can_kl = if rsi_mode { 0.0010 } else { 0.0015 };
+    }
+    if rsi_mode {
+        if is_qwen4 {
+            dream_args.attn_value_targets = true;
+        } else {
+            dream_args.router_targets = true;
+            dream_args.loop_ctrl_targets = true;
+        }
+        if dream_args.max_block_share >= 0.999 {
+            dream_args.max_block_share = 0.45;
+        }
+        if !step_scale_explicit {
+            dream_args.step_scale = 0.45;
+        }
+        if !ridge_mult_explicit {
+            dream_args.ridge_mult = 0.75;
+        }
+    }
+    dream_args.relay_chunk = if is_qwen4 { 64 } else { 0 };
+    if !out_overlay_explicit {
+        dream_args.out_overlay = PathBuf::from(if is_qwen4 {
+            "overlays/qwen4_nightly/overlay.safetensors"
+        } else {
+            "overlays/inkling2_nightly/overlay.safetensors"
+        });
+    }
+    if !model_explicit {
+        let default_name = if is_qwen4 { "qwen4-35b-a3b" } else { "inkling-2-mini" };
+        distill_args.self_distill_cfg.model = default_name.into();
+        collect_args.model = default_name.into();
+    }
+    if !base_eval_explicit {
+        if is_qwen4 {
+            if let Some(p) = [
+                "canaries/broad50_base_eval.json",
+                "data/canaries/broad50_base_eval.json",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+            {
+                dream_args.base_eval_json = p;
+            }
+        } else if let Some(p) = dream::default_inkling_canaries_path() {
             dream_args.base_eval_json = p;
         }
     }
@@ -835,8 +962,14 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Automatically chain onto currently promoted overlay if one exists
+    // Automatically chain onto currently promoted overlay if one exists.
+    // Keep Qwen4 (`overlays/`) and Inkling-2-Mini (`overlays/inkling2/`) in separate overlay stores
+    // so switching models never overwrites the other model's promoted overlay or history.
+    let overlays_root = overlays_root_override.unwrap_or_else(|| {
+        PathBuf::from(if is_qwen4 { "overlays" } else { "overlays/inkling2" })
+    });
     let gate_cfg = GateConfig {
+        overlays_root,
         skills_dir: distill_args.self_distill_cfg.skills_dir.clone(),
         ..Default::default()
     };
@@ -1099,16 +1232,17 @@ fn main() {
         "rollback" => {
             let mut base_url = "http://127.0.0.1:8001".to_string();
             let mut reload_server = true;
+            let mut root = GateConfig::default().overlays_root;
             let mut i = 1;
             while i < raw.len() {
                 match raw[i].as_str() {
                     "--base-url" => base_url = next_arg(&raw, &mut i, "--base-url"),
+                    "--overlays-root" => root = PathBuf::from(next_arg(&raw, &mut i, "--overlays-root")),
                     "--no-reload" => reload_server = false,
                     _ => {}
                 }
                 i += 1;
             }
-            let root = GateConfig::default().overlays_root;
             rollback_overlay(&root).map(|_| {
                 if reload_server {
                     let _ = hot_reload_server_overlay(&base_url, current_active_overlay(&root).as_deref());
@@ -1116,9 +1250,24 @@ fn main() {
             })
         }
         "status" => {
-            let g = GateConfig::default();
+            let mut g = GateConfig::default();
+            let mut custom_root = false;
+            let mut i = 1;
+            while i < raw.len() {
+                if raw[i] == "--overlays-root" {
+                    g.overlays_root = PathBuf::from(next_arg(&raw, &mut i, "--overlays-root"));
+                    custom_root = true;
+                }
+                i += 1;
+            }
             let d = DistillArgs::default();
-            print_store_status(&g.overlays_root, &g.skills_dir, &d.waking_log_dir)
+            let mut r = print_store_status(&g.overlays_root, &g.skills_dir, &d.waking_log_dir);
+            let inkling_root = PathBuf::from("overlays/inkling2");
+            if r.is_ok() && !custom_root && inkling_root.join("active.json").exists() {
+                println!("\n--- Inkling-2-Mini Overlay Store ({}) ---", inkling_root.display());
+                r = print_store_status(&inkling_root, &g.skills_dir, &d.waking_log_dir);
+            }
+            r
         }
         "schedule" => cmd_schedule(&raw[1..]),
         "probe-loop" => {

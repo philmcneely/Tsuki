@@ -7,6 +7,9 @@
 //! O(L^0) constant extra VRAM (~80-130 MiB even across all 48 logical layers!).
 
 use crate::chat_template::render_prompt_and_full;
+use crate::dream_qwen4::{
+    build_clean_teacher_messages_q4, compute_canary_kl, pick_strided, prune_small_kl_blocks,
+};
 use crate::linalg::{
     cholesky_solve, l2_norm, matmul_at_b_add, matmul_rm, project_nullspace, qr_reduced,
     solve_nnqp, svd_compress_woodbury, Rng,
@@ -40,6 +43,154 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Upper bound on an episode's `dream_weight`: matches Qwen4 so one episode never pulls too hard.
+const INKLING_MAX_EPISODE_WEIGHT: f32 = 2.0;
+/// Maximum number of canaries loaded from `--base-eval` (matches Qwen4's 64-canary cap).
+const INKLING_MAX_CANARIES: usize = 64;
+/// Truncate each canary response to its first 320 tokens (matches Qwen4).
+const INKLING_CANARY_RESP_TOKENS: usize = 320;
+/// Default tracked broad canary sets searched when `--base-eval` is absent.
+pub(crate) const INKLING_DEFAULT_CANARIES_PATHS: &[&str] = &[
+    "canaries/inkling2_broad50_base_eval.json",
+    "data/canaries/inkling2_broad50_base_eval.json",
+    "canaries/broad50_base_eval.json",
+    "data/canaries/broad50_base_eval.json",
+];
+
+/// Returns the first existing broad50 canary path for Inkling-2-Mini (preferring Inkling-specific
+/// base answers if generated, else falling back to the shared broad50 canary set).
+pub(crate) fn default_inkling_canaries_path() -> Option<PathBuf> {
+    INKLING_DEFAULT_CANARIES_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+}
+
+/// Loads canary `(full_ids, prompt_len)` sequences from either the modern self-contained `results`
+/// format (`canaries/broad50_base_eval.json` / `inkling2_broad50_base_eval.json`) or the legacy
+/// `{night1|main|rows}` + `--tasks` JSONL format.
+fn load_inkling_canaries(
+    base_eval_json: &std::path::Path,
+    tasks_jsonl: &std::path::Path,
+    tok: &BpeTokenizer,
+    max_seq_len: usize,
+) -> Result<(Vec<(Vec<u32>, usize)>, usize, PathBuf), Box<dyn std::error::Error>> {
+    let resolved = if base_eval_json.exists() {
+        base_eval_json.to_path_buf()
+    } else if let Some(p) = default_inkling_canaries_path() {
+        p
+    } else {
+        return Err(format!(
+            "Canary base-eval file not found: {} (and no broad50 fallback in canaries/)",
+            base_eval_json.display()
+        )
+        .into());
+    };
+
+    let base_eval: Value = serde_json::from_str(&std::fs::read_to_string(&resolved)?)?;
+    let mut all_cands: Vec<(Vec<u32>, usize)> = Vec::new();
+
+    // 1. Modern self-contained `results` array format (e.g. `canaries/broad50_base_eval.json`)
+    if let Some(arr) = base_eval.get("results").and_then(|x| x.as_array()) {
+        for r in arr {
+            if !r.get("passed").and_then(|x| x.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let msgs = r.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            if msgs.is_empty() {
+                continue;
+            }
+            let tools = r.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let rc = r.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
+            let ct = r.get("content").and_then(|x| x.as_str()).unwrap_or("");
+            let tcs = r.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+            let (p_str, full_str) = render_prompt_and_full(&msgs, &tools, rc, ct, &tcs);
+            let p_ids = tok.encode(&p_str);
+            if p_ids.len() + 4 >= max_seq_len {
+                continue;
+            }
+            let mut full_ids = tok.encode(&full_str);
+            full_ids.truncate(max_seq_len.min(p_ids.len() + INKLING_CANARY_RESP_TOKENS));
+            if full_ids.len() > p_ids.len() + 2 {
+                all_cands.push((full_ids, p_ids.len()));
+            }
+        }
+    } else {
+        // 2. Legacy `{night1|main|rows}` + `--tasks` JSONL format
+        let mut night1_by_id: HashMap<String, Value> = HashMap::new();
+        if tasks_jsonl.exists() {
+            let f = File::open(tasks_jsonl)?;
+            for line in BufReader::new(f).lines() {
+                let s = line?;
+                if s.trim().is_empty() {
+                    continue;
+                }
+                let t: Value = serde_json::from_str(&s)?;
+                if let Some(id) = t.get("id").and_then(|x| x.as_str()) {
+                    night1_by_id.insert(id.to_string(), t);
+                }
+            }
+        }
+        let canary_rows_opt = base_eval
+            .get("night1")
+            .and_then(|x| x.get("rows"))
+            .and_then(|x| x.as_array())
+            .or_else(|| base_eval.get("main").and_then(|x| x.get("rows")).and_then(|x| x.as_array()))
+            .or_else(|| base_eval.get("rows").and_then(|x| x.as_array()))
+            .or_else(|| {
+                base_eval.as_object().and_then(|m| {
+                    m.values()
+                        .find_map(|v| v.get("rows").and_then(|r| r.as_array()))
+                })
+            });
+        if let Some(rows) = canary_rows_opt {
+            for row in rows {
+                if !row.get("passed").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let tid = row.get("task_id").and_then(|x| x.as_str()).unwrap_or("");
+                let Some(task) = night1_by_id.get(tid) else {
+                    continue;
+                };
+                let msgs = task.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let tools = task.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let rc = row.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
+                let ct = row.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                let tcs = row.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                let (p_str, full_str) = render_prompt_and_full(&msgs, &tools, rc, ct, &tcs);
+                let p_ids = tok.encode(&p_str);
+                if p_ids.len() + 4 >= max_seq_len {
+                    continue;
+                }
+                let mut full_ids = tok.encode(&full_str);
+                full_ids.truncate(max_seq_len.min(p_ids.len() + INKLING_CANARY_RESP_TOKENS));
+                if full_ids.len() > p_ids.len() + 2 {
+                    all_cands.push((full_ids, p_ids.len()));
+                }
+            }
+        }
+    }
+
+    let mut canary_seqs: Vec<(Vec<u32>, usize)> = Vec::new();
+    let mut unique_can_tokens = 0usize;
+    if all_cands.len() <= INKLING_MAX_CANARIES {
+        for item in all_cands {
+            unique_can_tokens += item.0.len();
+            canary_seqs.push(item);
+        }
+    } else {
+        let mut chosen = Vec::new();
+        let all_idx: Vec<usize> = (0..all_cands.len()).collect();
+        pick_strided(&all_idx, INKLING_MAX_CANARIES, &mut chosen);
+        for idx in chosen {
+            let item = all_cands[idx].clone();
+            unique_can_tokens += item.0.len();
+            canary_seqs.push(item);
+        }
+    }
+    Ok((canary_seqs, unique_can_tokens, resolved))
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct DreamArgs {
     pub model_dir: PathBuf,
@@ -57,15 +208,14 @@ pub struct DreamArgs {
     pub night1_tasks_jsonl: PathBuf,
     pub out_overlay: PathBuf,
     pub init_overlay: Option<PathBuf>,
-    /// With `init_overlay` (Qwen4, standalone BF16): take the canary reference answers from the base
+    /// With `init_overlay` (standalone BF16): take the canary reference answers from the base
     /// weights instead of the overlaid ones, so the canary KL limit bounds the total drift from the
     /// base over all nights or steps, not only tonight's step.
     pub canary_ref_base: bool,
-    /// Qwen4, frozen-route line search: also measure each tau's canary KL with live routes and
-    /// reject a tau whose live full-token KL exceeds this. `0` = off (the frozen-route KL alone
-    /// decides, which can read ~30x below the live drift).
+    /// Frozen-route line search: also measure each tau's canary KL with live routes and
+    /// reject a tau whose live full-token excess KL exceeds this. `0` = off.
     pub max_live_can_kl: f32,
-    /// Qwen4: the night's step is this fraction of the best tau the line search found (the live
+    /// The night's step is this fraction of the best tau the line search found (the live
     /// audit then checks the smaller step). `1` = no brake.
     pub step_scale: f32,
     pub rank: usize,
@@ -110,6 +260,19 @@ pub struct DreamArgs {
     pub relay_check_layers: Vec<usize>,
     pub nvfp4_slots: Option<usize>,
     pub mxfp8_slots: Option<usize>,
+    /// Inkling-2-Mini full-layer mode: also train `mlp.gate.weight` (MoE router, `[128, 2304]`)
+    /// with its own independent Equal-KL blocks (~+18 MiB VRAM, 0% serving overhead).
+    #[serde(default)]
+    pub router_targets: bool,
+    /// Inkling-2-Mini full-layer mode: also train Loop Core `controllers.mlp.{down,gain,forget}_weight`
+    /// on physical layers 6..17 (~+28 MiB VRAM, zero relay stash overhead, 0% serving overhead).
+    #[serde(default)]
+    pub loop_ctrl_targets: bool,
+    /// Woodbury ridge multiplier `lambda = ridge_mult * mean_diag(G)`. `0.0` = engine default
+    /// (`0.25` on Inkling, `0.05` on Qwen4). Higher values (e.g. `0.75` under `--rsi-targets`)
+    /// damp single-prompt directions so only patterns shared across many prompts stick.
+    #[serde(default)]
+    pub ridge_mult: f32,
     /// Qwen4 only, experimental, default off: also update `self_attn.v_proj` of the 10 QSA layers
     /// (attention pattern held fixed; `v_proj` is solved first, `o_proj` on the residual).
     pub attn_value_targets: bool,
@@ -164,6 +327,7 @@ struct PreparedSeq {
     teacher_top_probs: Vec<f32>,
     base_teacher_kl: Vec<f32>,
     adv: f32,
+    has_process_adv: bool,
     logps: Vec<f32>,
     weights: Vec<f32>,
     token_advs: Vec<f32>, // [rows] token-level A_{i,t} (equals scalar adv when critic_kappa == 0; opsd_weight in OPSD)
@@ -175,9 +339,15 @@ struct PhysLayerMeta {
     wo_bf16: Vec<u8>,
     gate_bf16: Vec<u8>,
     router_f32: Vec<f32>,
+    ctrl_mlp_down_bf16: Option<Vec<u8>>,
+    ctrl_mlp_gain_bf16: Option<Vec<u8>>,
+    ctrl_mlp_forget_bf16: Option<Vec<u8>>,
     wo_norm: f32,
     gate_norm: f32,
     router_norm: f32,
+    ctrl_mlp_down_norm: f32,
+    ctrl_mlp_gain_norm: f32,
+    ctrl_mlp_forget_norm: f32,
     attn_sconv_lag0: Vec<f32>,
     mlp_sconv_lag0: Vec<f32>,
 }
@@ -193,10 +363,133 @@ struct TargetSpec {
     key: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BlockKind {
+    Attn,
+    Router,
+    CtrlMlp,
+}
+
 struct DepthBlock {
     name: &'static str,
     layers: Vec<usize>,
     probe_eps: f32,
+    kind: BlockKind,
+}
+
+fn snap_char_to_byte(s: &str, char_idx: usize) -> usize {
+    if char_idx == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+/// Optional Pond process / step-level credit assignment from a rollout sample JSON object.
+/// Supports:
+/// - `"token_advantages": [f32, ...]` (direct per-completion-token advantages)
+/// - `"span_advantages": [{"start_char": usize, "end_char": usize, "advantage": f32}, ...]`
+///   (character offsets relative to the completion text; unspecified spans keep `base_adv`)
+/// - `"step_advantages": [{"text": "...", "advantage": f32}, ...]`
+///   (exact substring match inside the completion text; unspecified spans keep `base_adv`)
+/// Values are clamped to `[-2.0, 2.0]` so no single prompt/step can dominate Woodbury.
+fn parse_sample_token_advantages(
+    samp: &Value,
+    tok: &BpeTokenizer,
+    p_str: &str,
+    full_str: &str,
+    p_len: usize,
+    resp_len: usize,
+    base_adv: f32,
+) -> Option<Vec<f32>> {
+    if resp_len == 0 {
+        return None;
+    }
+    if let Some(arr) = samp.get("token_advantages").and_then(|x| x.as_array()) {
+        if !arr.is_empty() {
+            let mut out = vec![base_adv; resp_len];
+            for (i, v) in arr.iter().take(resp_len).enumerate() {
+                if let Some(f) = v.as_f64() {
+                    if f.is_finite() {
+                        out[i] = (f as f32).clamp(-2.0, 2.0);
+                    }
+                }
+            }
+            return Some(out);
+        }
+    }
+    let comp_str = full_str.get(p_str.len()..).unwrap_or("");
+    let mut out = vec![base_adv; resp_len];
+    let mut applied = false;
+
+    let mut paint_byte_span = |b0: usize, b1: usize, val: f32| {
+        if b1 <= b0 || !val.is_finite() {
+            return;
+        }
+        let b0c = b0.min(comp_str.len());
+        let b1c = b1.min(comp_str.len());
+        let t0 = tok
+            .encode(&full_str[..p_str.len() + b0c])
+            .len()
+            .saturating_sub(p_len)
+            .min(resp_len);
+        let t1 = tok
+            .encode(&full_str[..p_str.len() + b1c])
+            .len()
+            .saturating_sub(p_len)
+            .min(resp_len);
+        let clamped = val.clamp(-2.0, 2.0);
+        for t in t0..t1.max(t0) {
+            out[t] = clamped;
+            applied = true;
+        }
+    };
+
+    if let Some(spans) = samp.get("span_advantages").and_then(|x| x.as_array()) {
+        for sp in spans {
+            let sc = sp.get("start_char").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let ec = sp.get("end_char").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let av = sp
+                .get("advantage")
+                .or_else(|| sp.get("adv"))
+                .and_then(|x| x.as_f64());
+            if let Some(a) = av {
+                let b0 = snap_char_to_byte(comp_str, sc);
+                let b1 = snap_char_to_byte(comp_str, ec);
+                paint_byte_span(b0, b1, a as f32);
+            }
+        }
+    }
+    if let Some(steps) = samp.get("step_advantages").and_then(|x| x.as_array()) {
+        let mut cursor = 0usize;
+        for st in steps {
+            let Some(txt) = st.get("text").and_then(|x| x.as_str()) else {
+                continue;
+            };
+            if txt.is_empty() {
+                continue;
+            }
+            let Some(a) = st
+                .get("advantage")
+                .or_else(|| st.get("adv"))
+                .and_then(|x| x.as_f64())
+            else {
+                continue;
+            };
+            let found = comp_str[cursor..]
+                .find(txt)
+                .map(|off| cursor + off)
+                .or_else(|| comp_str.find(txt));
+            if let Some(b0) = found {
+                let b1 = b0 + txt.len();
+                paint_byte_span(b0, b1, a as f32);
+                cursor = b1.min(comp_str.len());
+            }
+        }
+    }
+    applied.then_some(out)
 }
 
 fn bf16_bytes_to_f32_vec(raw: &[u8]) -> Vec<f32> {
@@ -449,32 +742,6 @@ fn drop_oldest_non_system(msgs: &mut Vec<Value>) -> bool {
     true
 }
 
-/// Injects concise hindsight guidance & distilled skill rules into the teacher's system prompt.
-fn inject_hindsight_into_messages(msgs: &[Value], hindsight_block: &str) -> Vec<Value> {
-    let mut out = msgs.to_vec();
-    if let Some(first) = out.first_mut() {
-        if first.get("role").and_then(|v| v.as_str()) == Some("system") {
-            let orig = first
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let merged = format!("{orig}\n\n{hindsight_block}");
-            if let Some(obj) = first.as_object_mut() {
-                obj.insert("content".into(), Value::String(merged));
-            }
-            return out;
-        }
-    }
-    out.insert(
-        0,
-        serde_json::json!({
-            "role": "system",
-            "content": hindsight_block,
-        }),
-    );
-    out
-}
-
 /// Exact ROC-AUC for binary labels `y` and continuous predictions `scores`.
 fn compute_roc_auc(y: &[bool], scores: &[f64]) -> (f64, usize) {
     let mut pos = Vec::new();
@@ -710,7 +977,51 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         (0..n_phys).collect()
     };
-    let blocks: Vec<DepthBlock> = if args.coda_only {
+    // Peek `--init-overlay` early so continued runs automatically preserve extra target families.
+    let prev_overlay_map = if let Some(ref init_path) = args.init_overlay {
+        println!("[tsuki] Continual Multi-Night mode: loading init overlay {}", init_path.display());
+        let raw_map = load_overlay_safetensors(init_path)?;
+        let inkling_only: HashMap<String, (usize, usize, usize, Vec<f32>, Vec<f32>)> = raw_map
+            .into_iter()
+            .filter(|(k, _)| k.starts_with("model.llm."))
+            .collect();
+        if inkling_only.is_empty() {
+            println!("[tsuki] WARNING: init overlay has no Inkling-2-Mini (`model.llm.*`) keys; starting from base.");
+            None
+        } else {
+            Some(inkling_only)
+        }
+    } else {
+        None
+    };
+    let prev_has_router = prev_overlay_map
+        .as_ref()
+        .is_some_and(|m| m.keys().any(|k| k.ends_with(".mlp.gate.weight")));
+    let prev_has_ctrl_mlp = prev_overlay_map
+        .as_ref()
+        .is_some_and(|m| m.keys().any(|k| k.contains(".controllers.mlp.")));
+    let want_router_full = !args.coda_only && (args.router_targets || prev_has_router);
+    let want_loop_ctrl = if !args.coda_only && (args.loop_ctrl_targets || prev_has_ctrl_mlp) {
+        if !relay_on {
+            eprintln!("[tsuki] WARNING: --loop-ctrl-targets needs --relay upstream|all; disabling loop-ctrl targets.");
+            false
+        } else if args.dense_fp8 {
+            eprintln!("[tsuki] WARNING: --loop-ctrl-targets needs BF16 dense weights (not --dense-fp8); disabling loop-ctrl targets.");
+            false
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    if want_router_full {
+        println!("[tsuki] + MoE Router targets enabled (`mlp.gate.weight`, independent Equal-KL blocks)");
+    }
+    if want_loop_ctrl {
+        println!("[tsuki] + Loop Core MLP Controller targets enabled (`controllers.mlp.{{down,gain,forget}}_weight`, L06-L17)");
+    }
+
+    let mut blocks: Vec<DepthBlock> = if args.coda_only {
         (coda_start..n_phys)
             .map(|li| {
                 let name: &'static str = match li {
@@ -725,6 +1036,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     name,
                     layers: vec![li],
                     probe_eps: 0.50,
+                    kind: BlockKind::Attn,
                 }
             })
             .collect()
@@ -734,34 +1046,74 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 name: "B0_Prelude(L00-05)",
                 layers: (0..6).collect(),
                 probe_eps: 0.08,
+                kind: BlockKind::Attn,
             },
             DepthBlock {
                 name: "B1_LoopEarly(L06-09)",
                 layers: (6..10).collect(),
                 probe_eps: 0.06,
+                kind: BlockKind::Attn,
             },
             DepthBlock {
                 name: "B2_LoopMid(L10-13)",
                 layers: (10..14).collect(),
                 probe_eps: 0.06,
+                kind: BlockKind::Attn,
             },
             DepthBlock {
                 name: "B3_LoopLate(L14-17)",
                 layers: (14..18).collect(),
                 probe_eps: 0.06,
+                kind: BlockKind::Attn,
             },
             DepthBlock {
                 name: "B4_CodaEarly(L18-20)",
                 layers: (18..21).collect(),
                 probe_eps: 0.15,
+                kind: BlockKind::Attn,
             },
             DepthBlock {
                 name: "B5_CodaLate(L21-23)",
                 layers: (21..24).collect(),
                 probe_eps: 0.15,
+                kind: BlockKind::Attn,
             },
         ]
     };
+    if want_router_full {
+        blocks.push(DepthBlock {
+            name: "B6_Rt_Pre(L00-05)",
+            layers: (0..6).collect(),
+            probe_eps: 0.40,
+            kind: BlockKind::Router,
+        });
+        blocks.push(DepthBlock {
+            name: "B7_Rt_Loop(L06-17)",
+            layers: (6..18).collect(),
+            probe_eps: 0.50,
+            kind: BlockKind::Router,
+        });
+        blocks.push(DepthBlock {
+            name: "B8_Rt_Coda(L18-23)",
+            layers: (18..24).collect(),
+            probe_eps: 0.15,
+            kind: BlockKind::Router,
+        });
+    }
+    if want_loop_ctrl {
+        blocks.push(DepthBlock {
+            name: "B9_CtrlMlp_Early(L06-11)",
+            layers: (6..12).collect(),
+            probe_eps: 0.25,
+            kind: BlockKind::CtrlMlp,
+        });
+        blocks.push(DepthBlock {
+            name: "B10_CtrlMlp_Late(L12-17)",
+            layers: (12..18).collect(),
+            probe_eps: 0.35,
+            kind: BlockKind::CtrlMlp,
+        });
+    }
 
     let capture_ils: Vec<usize> = if args.coda_only {
         (coda_logical_base..cfg.num_logical_layers()).collect()
@@ -770,6 +1122,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Build target specs
+    let r_ctrl = cfg.loop_gate_rank;
     let mut targets: Vec<TargetSpec> = Vec::new();
     let mut phys_target_indices: Vec<Vec<usize>> = vec![Vec::new(); n_phys];
     for &ip in &phys_layers {
@@ -798,18 +1151,51 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             key: format!("model.llm.layers.{ip}.attn.gate_attn.weight"),
         });
 
-        // Zero Coda target privilege: in full-layer mode, ALL 24 physical layers get the EXACT
-        // same symmetric (`wo_ud`, `gate_attn`) targets. Router targets are only attached in `--coda-only` ablation.
-        if args.coda_only && ip >= coda_start {
+        if (args.coda_only && ip >= coda_start) || want_router_full {
             phys_target_indices[ip].push(targets.len());
             targets.push(TargetSpec {
                 ip,
                 role: TargetRole::Router,
                 out_f: n_exp,
                 in_f: h,
-                r0: args.r0,
-                k_sk: (args.r0 + 8).min(h / 2),
+                r0: r0_use,
+                k_sk: (r0_use + 8).min(h / 2),
                 key: format!("model.llm.layers.{ip}.mlp.gate.weight"),
+            });
+        }
+
+        if want_loop_ctrl && is_loop {
+            let r0_down = args.r0_loop.min(h);
+            let r0_gf = (r_ctrl / 3).max(8).min(r_ctrl / 2); // e.g. 21 out of 64 -> leaves ~42 orthogonal dims
+            phys_target_indices[ip].push(targets.len());
+            targets.push(TargetSpec {
+                ip,
+                role: TargetRole::CtrlMlpDown,
+                out_f: r_ctrl,
+                in_f: 2 * h,
+                r0: r0_down,
+                k_sk: (r0_down + 8).min(h),
+                key: format!("model.llm.layers.{ip}.controllers.mlp.down_weight"),
+            });
+            phys_target_indices[ip].push(targets.len());
+            targets.push(TargetSpec {
+                ip,
+                role: TargetRole::CtrlMlpGain,
+                out_f: h,
+                in_f: r_ctrl,
+                r0: r0_gf,
+                k_sk: (r0_gf + 8).min(r_ctrl / 2),
+                key: format!("model.llm.layers.{ip}.controllers.mlp.gain_weight"),
+            });
+            phys_target_indices[ip].push(targets.len());
+            targets.push(TargetSpec {
+                ip,
+                role: TargetRole::CtrlMlpForget,
+                out_f: h,
+                in_f: r_ctrl,
+                r0: r0_gf,
+                k_sk: (r0_gf + 8).min(r_ctrl / 2),
+                key: format!("model.llm.layers.{ip}.controllers.mlp.forget_weight"),
             });
         }
     }
@@ -830,6 +1216,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut used_groups = 0usize;
     let mut unique_dream_tokens = 0usize;
     let mut opsd_loaded = 0usize;
+    let mut waking_non_opsd_loaded = 0usize;
     let mut opsd_autofitted = 0usize;
 
     let mut opsd_files: Vec<PathBuf> = Vec::new();
@@ -857,41 +1244,13 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .get("episode_kind")
                 .and_then(|v| v.as_str())
                 .unwrap_or("waking");
-            let hindsight_note = ep
-                .get("hindsight_note")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let skill_rule = ep
-                .get("distilled_skill")
-                .and_then(|v| v.get("skill_rule"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let skill_avoid = ep
-                .get("distilled_skill")
-                .and_then(|v| v.get("avoid"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if hindsight_note.is_empty() && skill_rule.is_empty() {
+            let is_failed = matches!(ep_kind, "tool_failure" | "loop_retry_abort");
+            let is_praised = ep_kind == "praised";
+            // Per-episode weight from the distiller (clear reward -> higher), capped identically to Qwen4.
+            let w = (ep.get("dream_weight").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32)
+                .clamp(0.0, INKLING_MAX_EPISODE_WEIGHT);
+            if w <= 0.0 {
                 continue;
-            }
-            // Clean domain-only guidance (use crisp `skill_rule` + `avoid` directly; only fall back
-            // to `hindsight_note` when `skill_rule` is empty, avoiding meta-chatter like "Your call used...")
-            let mut h_block = String::from("Domain guidance for this request:");
-            if !skill_rule.is_empty() {
-                h_block.push_str(&format!("\n- Rule: {skill_rule}"));
-                if !skill_avoid.is_empty() {
-                    h_block.push_str(&format!("\n- Avoid: {skill_avoid}"));
-                }
-            } else {
-                if !hindsight_note.is_empty() {
-                    h_block.push_str(&format!("\n- Rule: {hindsight_note}"));
-                }
-                if !skill_avoid.is_empty() {
-                    h_block.push_str(&format!("\n- Avoid: {skill_avoid}"));
-                }
             }
 
             let mut msgs = ep
@@ -918,95 +1277,215 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
 
-            // Auto-fit long waking prompts so real episodes never silently drop on tool-schema bloat!
-            let encode_pair = |m: &[Value], tls: &[Value]| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
-                let (s_p_str, s_full_str) = render_prompt_and_full(m, tls, rc, ct, &tcs);
-                let s_p = tok.encode(&s_p_str);
-                let s_full = tok.encode(&s_full_str);
-                let t_msgs = inject_hindsight_into_messages(m, &h_block);
-                let (t_p_str, _) = render_prompt_and_full(&t_msgs, tls, "", "", &[]);
-                let t_p = tok.encode(&t_p_str);
-                (s_p, s_full, t_p)
-            };
-
-            let (mut s_p_ids, mut s_full_raw, mut t_p_ids) = encode_pair(&msgs, &tools);
-            let mut did_fit = false;
-            if s_p_ids.len().max(t_p_ids.len()) + 64 >= args.max_seq_len && tools.len() > 2 {
-                tools = filter_essential_tools(&tools, &ep, &tcs);
-                let (a, b, c) = encode_pair(&msgs, &tools);
-                s_p_ids = a;
-                s_full_raw = b;
-                t_p_ids = c;
-                did_fit = true;
-            }
-            while s_p_ids.len().max(t_p_ids.len()) + 64 >= args.max_seq_len {
-                if !drop_oldest_non_system(&mut msgs) {
-                    break;
-                }
-                let (a, b, c) = encode_pair(&msgs, &tools);
-                s_p_ids = a;
-                s_full_raw = b;
-                t_p_ids = c;
-                did_fit = true;
-            }
-
-            if s_full_raw.len() <= s_p_ids.len() + 8 {
-                continue;
-            }
-            let resp_ids_all = &s_full_raw[s_p_ids.len()..];
-            let max_prompt = s_p_ids.len().max(t_p_ids.len());
-            if max_prompt + 16 >= args.max_seq_len {
-                continue;
-            }
-            let keep_resp = resp_ids_all.len().min(args.max_seq_len - max_prompt);
-            if keep_resp < 8 {
-                continue;
-            }
-            if did_fit {
-                opsd_autofitted += 1;
-            }
-            let mut s_ids = s_p_ids.clone();
-            s_ids.extend_from_slice(&resp_ids_all[..keep_resp]);
-            let mut t_ids = t_p_ids.clone();
-            t_ids.extend_from_slice(&resp_ids_all[..keep_resp]);
-
             let task_id = ep
                 .get("id")
                 .and_then(|x| x.as_str())
                 .unwrap_or("opsd_ep")
                 .to_string();
-            let cur_group_idx = used_groups;
-            used_groups += 1;
-            opsd_loaded += 1;
-            unique_dream_tokens += s_ids.len();
-            dream_seqs.push(PreparedSeq {
-                ids: s_ids,
-                p_len: s_p_ids.len(),
-                teacher_ids: t_ids,
-                teacher_p_len: t_p_ids.len(),
-                teacher_top_ids: Vec::new(),
-                teacher_top_probs: Vec::new(),
-                base_teacher_kl: Vec::new(),
-                task_id,
-                group_idx: cur_group_idx,
-                is_opsd: true,
-                is_tool: !tools.is_empty(),
-                passed: ep_kind != "tool_failure" && ep_kind != "loop_retry_abort",
-                r_eff: 1.0,
-                group_mu: 0.0,
-                adv: args.opsd_weight,
-                token_advs: Vec::new(),
-                logps: Vec::new(),
-                weights: Vec::new(),
-                dh_coda: Vec::new(),
-                dh_fin: Vec::new(),
-            });
+
+            // Helper: auto-fit student sequence (and optional teacher messages) inside `args.max_seq_len`.
+            let fit_student_only = |m: &mut Vec<Value>, tls: &mut Vec<Value>| -> Option<(Vec<u32>, usize, bool)> {
+                let encode_s = |mm: &[Value], tt: &[Value]| -> (Vec<u32>, Vec<u32>) {
+                    let (p_str, f_str) = render_prompt_and_full(mm, tt, rc, ct, &tcs);
+                    (tok.encode(&p_str), tok.encode(&f_str))
+                };
+                let (mut s_p, mut s_full) = encode_s(m, tls);
+                let mut did_fit = false;
+                if s_p.len() + 64 >= args.max_seq_len && tls.len() > 2 {
+                    *tls = filter_essential_tools(tls, &ep, &tcs);
+                    let (a, b) = encode_s(m, tls);
+                    s_p = a;
+                    s_full = b;
+                    did_fit = true;
+                }
+                while s_p.len() + 64 >= args.max_seq_len {
+                    if !drop_oldest_non_system(m) {
+                        break;
+                    }
+                    let (a, b) = encode_s(m, tls);
+                    s_p = a;
+                    s_full = b;
+                    did_fit = true;
+                }
+                if s_full.len() <= s_p.len() + 8 || s_p.len() + 16 >= args.max_seq_len {
+                    return None;
+                }
+                let keep_resp = (s_full.len() - s_p.len()).min(args.max_seq_len - s_p.len());
+                if keep_resp < 8 {
+                    return None;
+                }
+                let mut s_ids = s_p.clone();
+                s_ids.extend_from_slice(&s_full[s_p.len()..s_p.len() + keep_resp]);
+                Some((s_ids, s_p.len(), did_fit))
+            };
+
+            if is_failed {
+                // OPSD v2 (matches Qwen4): failed trajectories get gentle Reverse-KL suppression
+                // (never Forward-KL onto a derailed prefix!).
+                let Some((s_ids, p_len, did_fit)) = fit_student_only(&mut msgs, &mut tools) else {
+                    continue;
+                };
+                if did_fit {
+                    opsd_autofitted += 1;
+                }
+                let cur_group_idx = used_groups;
+                used_groups += 1;
+                waking_non_opsd_loaded += 1;
+                unique_dream_tokens += s_ids.len();
+                dream_seqs.push(PreparedSeq {
+                    ids: s_ids,
+                    p_len,
+                    teacher_ids: Vec::new(),
+                    teacher_p_len: 0,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    task_id,
+                    group_idx: cur_group_idx,
+                    is_opsd: false,
+                    is_tool: !tools.is_empty(),
+                    passed: false,
+                    r_eff: 0.0,
+                    group_mu: 0.35 * args.opsd_weight * w,
+                    adv: -0.35 * args.opsd_weight * w,
+                    has_process_adv: false,
+                    token_advs: Vec::new(),
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    dh_coda: Vec::new(),
+                    dh_fin: Vec::new(),
+                });
+            } else if build_clean_teacher_messages_q4(&msgs, &ep).is_some() {
+                // OPSD Forward-KL (matches Qwen4): includes praised episodes whenever a
+                // hindsight_note or lesson is present, using the exact same `[Domain Guidance]`
+                // teacher prompt (hindsight_note first, then skill_rule, then avoid).
+                let encode_pair = |m: &[Value], tls: &[Value]| -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+                    let (s_p_str, s_full_str) = render_prompt_and_full(m, tls, rc, ct, &tcs);
+                    let s_p = tok.encode(&s_p_str);
+                    let s_full = tok.encode(&s_full_str);
+                    let t_msgs = build_clean_teacher_messages_q4(m, &ep)?;
+                    let (t_p_str, _) = render_prompt_and_full(&t_msgs, tls, "", "", &[]);
+                    let t_p = tok.encode(&t_p_str);
+                    Some((s_p, s_full, t_p))
+                };
+
+                let Some((mut s_p_ids, mut s_full_raw, mut t_p_ids)) = encode_pair(&msgs, &tools) else {
+                    continue;
+                };
+                let mut did_fit = false;
+                if s_p_ids.len().max(t_p_ids.len()) + 64 >= args.max_seq_len && tools.len() > 2 {
+                    tools = filter_essential_tools(&tools, &ep, &tcs);
+                    if let Some((a, b, c)) = encode_pair(&msgs, &tools) {
+                        s_p_ids = a;
+                        s_full_raw = b;
+                        t_p_ids = c;
+                        did_fit = true;
+                    }
+                }
+                while s_p_ids.len().max(t_p_ids.len()) + 64 >= args.max_seq_len {
+                    if !drop_oldest_non_system(&mut msgs) {
+                        break;
+                    }
+                    if let Some((a, b, c)) = encode_pair(&msgs, &tools) {
+                        s_p_ids = a;
+                        s_full_raw = b;
+                        t_p_ids = c;
+                        did_fit = true;
+                    } else {
+                        break;
+                    }
+                }
+
+                if s_full_raw.len() <= s_p_ids.len() + 8 {
+                    continue;
+                }
+                let resp_ids_all = &s_full_raw[s_p_ids.len()..];
+                let max_prompt = s_p_ids.len().max(t_p_ids.len());
+                if max_prompt + 16 >= args.max_seq_len {
+                    continue;
+                }
+                let keep_resp = resp_ids_all.len().min(args.max_seq_len - max_prompt);
+                if keep_resp < 8 {
+                    continue;
+                }
+                if did_fit {
+                    opsd_autofitted += 1;
+                }
+                let mut s_ids = s_p_ids.clone();
+                s_ids.extend_from_slice(&resp_ids_all[..keep_resp]);
+                let mut t_ids = t_p_ids.clone();
+                t_ids.extend_from_slice(&resp_ids_all[..keep_resp]);
+
+                let cur_group_idx = used_groups;
+                used_groups += 1;
+                opsd_loaded += 1;
+                unique_dream_tokens += s_ids.len();
+                dream_seqs.push(PreparedSeq {
+                    ids: s_ids,
+                    p_len: s_p_ids.len(),
+                    teacher_ids: t_ids,
+                    teacher_p_len: t_p_ids.len(),
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    task_id,
+                    group_idx: cur_group_idx,
+                    is_opsd: true,
+                    is_tool: !tools.is_empty(),
+                    passed: true,
+                    r_eff: 1.0,
+                    group_mu: 0.0,
+                    adv: args.opsd_weight * w,
+                    has_process_adv: false,
+                    token_advs: Vec::new(),
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    dh_coda: Vec::new(),
+                    dh_fin: Vec::new(),
+                });
+            } else if is_praised {
+                // Fallback when a praised turn carries neither hindsight_note nor distilled_skill.
+                let Some((s_ids, p_len, did_fit)) = fit_student_only(&mut msgs, &mut tools) else {
+                    continue;
+                };
+                if did_fit {
+                    opsd_autofitted += 1;
+                }
+                let cur_group_idx = used_groups;
+                used_groups += 1;
+                waking_non_opsd_loaded += 1;
+                unique_dream_tokens += s_ids.len();
+                dream_seqs.push(PreparedSeq {
+                    ids: s_ids,
+                    p_len,
+                    teacher_ids: Vec::new(),
+                    teacher_p_len: 0,
+                    teacher_top_ids: Vec::new(),
+                    teacher_top_probs: Vec::new(),
+                    base_teacher_kl: Vec::new(),
+                    task_id,
+                    group_idx: cur_group_idx,
+                    is_opsd: false,
+                    is_tool: !tools.is_empty(),
+                    passed: true,
+                    r_eff: 1.0,
+                    group_mu: 1.0 - 0.35 * args.opsd_weight * w,
+                    adv: 0.35 * args.opsd_weight * w,
+                    has_process_adv: false,
+                    token_advs: Vec::new(),
+                    logps: Vec::new(),
+                    weights: Vec::new(),
+                    dh_coda: Vec::new(),
+                    dh_fin: Vec::new(),
+                });
+            }
         }
     }
     if has_opsd {
         println!(
-            "[tsuki-OPSD] Loaded {} self-distilled hindsight episodes (auto-fitted={}, {} student tok) from {} file(s)",
+            "[tsuki-OPSD] Loaded {} OPSD + {} waking (failed/praised) episodes (auto-fitted={}, {} student tok) from {} file(s)",
             opsd_loaded,
+            waking_non_opsd_loaded,
             opsd_autofitted,
             unique_dream_tokens,
             opsd_files.len()
@@ -1044,7 +1523,12 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             let mu = rews.iter().sum::<f64>() / rews.len() as f64;
             let std = (rews.iter().map(|r| (r - mu).powi(2)).sum::<f64>() / rews.len() as f64).sqrt();
-            if std < 1e-3 {
+            let grp_has_process = samples.iter().any(|s| {
+                s.get("token_advantages").is_some()
+                    || s.get("span_advantages").is_some()
+                    || s.get("step_advantages").is_some()
+            });
+            if std < 1e-3 && !grp_has_process {
                 continue;
             }
             let cur_group_idx = used_groups;
@@ -1077,6 +1561,22 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 if full_ids.len() <= p_ids.len() + 8 {
                     continue;
                 }
+                let resp_len = full_ids.len() - p_ids.len();
+                let proc_advs = parse_sample_token_advantages(
+                    samp,
+                    &tok,
+                    &p_str,
+                    &full_str,
+                    p_ids.len(),
+                    resp_len,
+                    adv,
+                );
+                let has_process_adv = proc_advs.is_some();
+                let eff_adv = if let Some(ref pa) = proc_advs {
+                    pa.iter().sum::<f32>() / pa.len().max(1) as f32
+                } else {
+                    adv
+                };
                 unique_dream_tokens += full_ids.len();
                 rlvr_loaded += 1;
                 dream_seqs.push(PreparedSeq {
@@ -1094,8 +1594,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     passed,
                     r_eff: r as f32,
                     group_mu: mu as f32,
-                    adv,
-                    token_advs: Vec::new(),
+                    adv: eff_adv,
+                    has_process_adv,
+                    token_advs: proc_advs.unwrap_or_default(),
                     logps: Vec::new(),
                     weights: Vec::new(),
                     dh_coda: Vec::new(),
@@ -1123,80 +1624,23 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
-    // 3. Load held-out-clean Canary anchors
-    let mut night1_by_id: HashMap<String, Value> = HashMap::new();
-    {
-        let f = File::open(&args.night1_tasks_jsonl)?;
-        for line in BufReader::new(f).lines() {
-            let s = line?;
-            if s.trim().is_empty() {
-                continue;
-            }
-            let t: Value = serde_json::from_str(&s)?;
-            if let Some(id) = t.get("id").and_then(|x| x.as_str()) {
-                night1_by_id.insert(id.to_string(), t);
-            }
-        }
+    // 3. Load held-out-clean Canary anchors (supports both broad50 `results` format up to 64
+    //    canaries @ 320 response tokens and legacy `{night1|main|rows}` + `--tasks` format).
+    let (canary_seqs, unique_can_tokens, canary_src_path) =
+        load_inkling_canaries(&args.base_eval_json, &args.night1_tasks_jsonl, &tok, args.max_seq_len)?;
+    if canary_seqs.is_empty() {
+        return Err(format!(
+            "No usable canary anchors loaded from {}",
+            canary_src_path.display()
+        )
+        .into());
     }
-    let base_eval: Value = serde_json::from_str(&std::fs::read_to_string(&args.base_eval_json)?)?;
-    let mut canary_seqs: Vec<(Vec<u32>, usize)> = Vec::new();
-    let mut unique_can_tokens = 0usize;
-    let canary_rows_opt = base_eval
-        .get("night1")
-        .and_then(|x| x.get("rows"))
-        .and_then(|x| x.as_array())
-        .or_else(|| base_eval.get("main").and_then(|x| x.get("rows")).and_then(|x| x.as_array()))
-        .or_else(|| base_eval.get("rows").and_then(|x| x.as_array()))
-        .or_else(|| {
-            base_eval.as_object().and_then(|m| {
-                m.values()
-                    .find_map(|v| v.get("rows").and_then(|r| r.as_array()))
-            })
-        });
-    if let Some(rows) = canary_rows_opt {
-        let mut all_cands: Vec<(Vec<u32>, usize)> = Vec::new();
-        for row in rows {
-            if !row.get("passed").and_then(|x| x.as_bool()).unwrap_or(false) {
-                continue;
-            }
-            let tid = row.get("task_id").and_then(|x| x.as_str()).unwrap_or("");
-            let Some(task) = night1_by_id.get(tid) else {
-                continue;
-            };
-            let msgs = task.get("messages").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-            let tools = task.get("tools").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-            let rc = row.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("");
-            let ct = row.get("content").and_then(|x| x.as_str()).unwrap_or("");
-            let tcs = row.get("tool_calls").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-            let (p_str, full_str) = render_prompt_and_full(&msgs, &tools, rc, ct, &tcs);
-            let p_ids = tok.encode(&p_str);
-            let mut full_ids = tok.encode(&full_str);
-            let cap_len = args.max_seq_len.min(1536);
-            if full_ids.len() > cap_len {
-                full_ids.truncate(cap_len);
-            }
-            if full_ids.len() > p_ids.len() + 8 {
-                all_cands.push((full_ids, p_ids.len()));
-            }
-        }
-        // Evenly stratified selection across the entire task suite so ALL task families
-        // (e.g. tool calls + Python + Rust) are protected in both Null-Space U0 and KL guard!
-        let max_can = 10usize;
-        if all_cands.len() <= max_can {
-            for item in all_cands {
-                unique_can_tokens += item.0.len();
-                canary_seqs.push(item);
-            }
-        } else {
-            let n_c = all_cands.len();
-            for i in 0..max_can {
-                let idx = (i * (n_c - 1)) / (max_can - 1);
-                let item = all_cands[idx].clone();
-                unique_can_tokens += item.0.len();
-                canary_seqs.push(item);
-            }
-        }
-    }
+    println!(
+        "[tsuki] Loaded {} canary anchors ({} tok) from {}",
+        canary_seqs.len(),
+        unique_can_tokens,
+        canary_src_path.display()
+    );
     let total_unique_tokens = unique_dream_tokens + unique_can_tokens;
     println!(
         "[tsuki] Prepared {} dreams ({} tok) + {} canaries ({} tok) = {} unique tok | {} targets ({} phys / {} logical)",
@@ -1212,14 +1656,24 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. Load native CUDA Inkling2Engine (optionally stacking onto `--init-overlay` for Multi-Night Dreaming!)
     let t_load = Instant::now();
-    let prev_overlay_map = if let Some(ref init_path) = args.init_overlay {
-        println!("[tsuki] Continual Multi-Night mode: loading init overlay {}", init_path.display());
-        std::env::set_var("SMALLTIDE_OVERLAY", init_path);
-        Some(load_overlay_safetensors(init_path)?)
+
+    // `--canary-ref-base`: load base weights first so Phase 0 can take canary references on the
+    // base weights, then apply `init_overlay` onto GPU before the Phase 0 U0 pass.
+    let ref_base = args.canary_ref_base && prev_overlay_map.is_some() && !args.dense_fp8;
+    if args.canary_ref_base && prev_overlay_map.is_some() && args.dense_fp8 {
+        eprintln!(
+            "[tsuki] WARNING: --canary-ref-base needs BF16 dense weights; canary references come from the overlaid weights."
+        );
+    }
+    if !ref_base {
+        if let (Some(ref init_path), Some(_)) = (&args.init_overlay, &prev_overlay_map) {
+            std::env::set_var("SMALLTIDE_OVERLAY", init_path);
+        } else {
+            std::env::remove_var("SMALLTIDE_OVERLAY");
+        }
     } else {
         std::env::remove_var("SMALLTIDE_OVERLAY");
-        None
-    };
+    }
 
     let sf_path = args.model_dir.join("model-00001-of-00001.safetensors");
     let stide_path = args.model_dir.join("experts.stide");
@@ -1243,13 +1697,35 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let m_lag0: Vec<f32> = (0..h)
             .map(|d| (ly.mlp_sconv[d * k_sc + (k_sc - 1)] + 1.0) * sconv_inv)
             .collect();
+        let (c_down, c_gain, c_forget, c_down_n, c_gain_n, c_forget_n) = if let Some(ref ctrls) = ly.controllers {
+            let c = &ctrls[3];
+            let dn = l2_norm(&bf16_bytes_to_f32_vec(&c.down.data));
+            let gn = l2_norm(&bf16_bytes_to_f32_vec(&c.gain.data));
+            let fn_ = l2_norm(&bf16_bytes_to_f32_vec(&c.forget.data));
+            (
+                Some(c.down.data.clone()),
+                Some(c.gain.data.clone()),
+                Some(c.forget.data.clone()),
+                dn,
+                gn,
+                fn_,
+            )
+        } else {
+            (None, None, None, 0.0, 0.0, 0.0)
+        };
         phys_meta.push(PhysLayerMeta {
             wo_bf16: ly.wo.data.clone(),
             gate_bf16: ly.gate_attn.data.clone(),
             router_f32: ly.router_weight.clone(),
+            ctrl_mlp_down_bf16: c_down,
+            ctrl_mlp_gain_bf16: c_gain,
+            ctrl_mlp_forget_bf16: c_forget,
             wo_norm: l2_norm(&wo_f),
             gate_norm: l2_norm(&ga_f),
             router_norm: l2_norm(&ly.router_weight),
+            ctrl_mlp_down_norm: c_down_n,
+            ctrl_mlp_gain_norm: c_gain_n,
+            ctrl_mlp_forget_norm: c_forget_n,
             attn_sconv_lag0: a_lag0,
             mlp_sconv_lag0: m_lag0,
         });
@@ -1325,7 +1801,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, _>>()?;
 
     let max_seq_rows = args.max_seq_len.max(2048);
-    let d_x_buf = backend.alloc_device(max_chunk * q_dim * 4)?;
+    let x_buf_cols = if want_loop_ctrl { (2 * h).max(q_dim) } else { q_dim };
+    let d_x_buf = backend.alloc_device(max_chunk * x_buf_cols * 4)?;
     let d_y_buf = backend.alloc_device(max_chunk * q_dim * 4)?;
     let d_dh_att = backend.alloc_device(max_chunk * h * 4)?;
     let d_dy_wo = backend.alloc_device(max_chunk * h * 4)?;
@@ -1372,7 +1849,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 TargetRole::WoUd => 0,
                 TargetRole::GateAttn => 1,
                 TargetRole::Router => 2,
-            TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
+                TargetRole::CtrlMlpDown => 3,
+                TargetRole::CtrlMlpGain => 4,
+                TargetRole::CtrlMlpForget => 5,
                 TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
             };
             ctx.phys_targets[ts.ip].push(GpuTargetSlot {
@@ -1395,6 +1874,194 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // PHASE 0: On-GPU Canary Null-Space U0 Sketches + On-GPU ref_lp (ZERO D2H!)
     // =========================================================================
     let t0 = Instant::now();
+    let cal_can_n = canary_seqs.len();
+    let mut can_ref_lps: Vec<Vec<f32>> = Vec::with_capacity(canary_seqs.len());
+    let mut can_ref_top: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(canary_seqs.len());
+    let mut can_ref_hiddens: Vec<Vec<f32>> = Vec::with_capacity(canary_seqs.len());
+    let mut can_boundaries: Vec<Option<CodaBoundarySnapshot>> = Vec::with_capacity(canary_seqs.len());
+    // `can_routes`: every logical layer pinned. `can_routes_deep`: only layers upstream of Coda.
+    let mut can_routes: Vec<Option<Arc<RouteTrace>>> = Vec::with_capacity(canary_seqs.len());
+    let mut can_routes_deep: Vec<Option<Arc<RouteTrace>>> = Vec::with_capacity(canary_seqs.len());
+
+    // With `--canary-ref-base`, `can_ref_*` holds base-weight references (for Stage 4 cumulative
+    // drift), while `stage3_can_ref_*` holds overlaid-weight references so Stage 3 NNQP measures
+    // incremental per-block curvature and Stage 4 measures the tau=1e-5 routing floor against the
+    // overlaid weights (not subtracting prior-night drift!).
+    let mut stage3_can_ref_lps: Vec<Vec<f32>> = Vec::new();
+    let mut stage3_can_ref_top: Vec<(Vec<u32>, Vec<f32>)> = Vec::new();
+    let mut stage3_can_routes: Vec<Option<Arc<RouteTrace>>> = Vec::new();
+    let mut stage3_can_routes_deep: Vec<Option<Arc<RouteTrace>>> = Vec::new();
+
+    if ref_base {
+        let t_ref = Instant::now();
+        engine.set_dream_route_record(true);
+        for (ids, p_len) in &canary_seqs {
+            let cap = engine.prefill_with_dream_tap(
+                ids,
+                DreamTapConfig {
+                    pos_start: p_len - 1,
+                    pos_end: ids.len() - 1,
+                    min_layer: 0,
+                    logical_layers: Vec::new(),
+                    capture_layers: false,
+                    capture_moe_tmp: false,
+                    moe_tmp_min_logical: coda_logical_base,
+                    pass_patch: None,
+                },
+            )?;
+            let g_out =
+                engine.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, &ids[*p_len..], true)?;
+            can_ref_lps.push(g_out.logps);
+            can_ref_top.push((g_out.top_ids, g_out.top_probs));
+            let tr = engine.take_dream_route_trace();
+            can_routes_deep.push(tr.as_ref().map(|t| Arc::new(deep_only_trace(t, coda_logical_base))));
+            can_routes.push(tr.map(Arc::new));
+        }
+        engine.set_dream_route_record(false);
+
+        // Now apply `init_overlay` onto host metadata and GPU weights before the U0 sketch pass!
+        let mut n_patched = 0usize;
+        if let Some(ref prev_map) = prev_overlay_map {
+            for ip in 0..n_phys {
+                let pm = &mut phys_meta[ip];
+                let wo_key = format!("model.llm.layers.{ip}.attn.wo_ud.weight");
+                let ga_key = format!("model.llm.layers.{ip}.attn.gate_attn.weight");
+                let rt_key = format!("model.llm.layers.{ip}.mlp.gate.weight");
+                let mut touched_wo = false;
+                let mut touched_ga = false;
+                let mut touched_rt = false;
+                if let Some((out_f, in_f, rk, a, b)) = prev_map.get(&wo_key) {
+                    let ad = LowRankAdapter {
+                        layer_idx: ip,
+                        role: TargetRole::WoUd,
+                        key: wo_key,
+                        out_f: *out_f,
+                        in_f: *in_f,
+                        rank: *rk,
+                        a: a.clone(),
+                        b: b.clone(),
+                    };
+                    pm.wo_bf16 = apply_lowrank_to_bf16(&pm.wo_bf16, &ad, 1.0);
+                    pm.wo_norm = l2_norm(&bf16_bytes_to_f32_vec(&pm.wo_bf16));
+                    touched_wo = true;
+                    n_patched += 1;
+                }
+                if let Some((out_f, in_f, rk, a, b)) = prev_map.get(&ga_key) {
+                    let ad = LowRankAdapter {
+                        layer_idx: ip,
+                        role: TargetRole::GateAttn,
+                        key: ga_key,
+                        out_f: *out_f,
+                        in_f: *in_f,
+                        rank: *rk,
+                        a: a.clone(),
+                        b: b.clone(),
+                    };
+                    pm.gate_bf16 = apply_lowrank_to_bf16(&pm.gate_bf16, &ad, 1.0);
+                    pm.gate_norm = l2_norm(&bf16_bytes_to_f32_vec(&pm.gate_bf16));
+                    touched_ga = true;
+                    n_patched += 1;
+                }
+                if let Some((out_f, in_f, rk, a, b)) = prev_map.get(&rt_key) {
+                    let ad = LowRankAdapter {
+                        layer_idx: ip,
+                        role: TargetRole::Router,
+                        key: rt_key,
+                        out_f: *out_f,
+                        in_f: *in_f,
+                        rank: *rk,
+                        a: a.clone(),
+                        b: b.clone(),
+                    };
+                    pm.router_f32 = apply_lowrank_to_f32(&pm.router_f32, &ad, 1.0);
+                    pm.router_norm = l2_norm(&pm.router_f32);
+                    touched_rt = true;
+                    n_patched += 1;
+                }
+                if touched_wo || touched_ga || touched_rt {
+                    engine.patch_layer_weights(
+                        ip,
+                        touched_wo.then_some(pm.wo_bf16.as_slice()),
+                        touched_ga.then_some(pm.gate_bf16.as_slice()),
+                        touched_rt.then_some(pm.router_f32.as_slice()),
+                    )?;
+                }
+                let mut touched_cd = false;
+                let mut touched_cg = false;
+                let mut touched_cf = false;
+                if let Some(ref mut raw) = pm.ctrl_mlp_down_bf16 {
+                    let key = format!("model.llm.layers.{ip}.controllers.mlp.down_weight");
+                    if let Some((out_f, in_f, rk, a, b)) = prev_map.get(&key) {
+                        let ad = LowRankAdapter {
+                            layer_idx: ip,
+                            role: TargetRole::CtrlMlpDown,
+                            key,
+                            out_f: *out_f,
+                            in_f: *in_f,
+                            rank: *rk,
+                            a: a.clone(),
+                            b: b.clone(),
+                        };
+                        *raw = apply_lowrank_to_bf16(raw, &ad, 1.0);
+                        pm.ctrl_mlp_down_norm = l2_norm(&bf16_bytes_to_f32_vec(raw));
+                        touched_cd = true;
+                        n_patched += 1;
+                    }
+                }
+                if let Some(ref mut raw) = pm.ctrl_mlp_gain_bf16 {
+                    let key = format!("model.llm.layers.{ip}.controllers.mlp.gain_weight");
+                    if let Some((out_f, in_f, rk, a, b)) = prev_map.get(&key) {
+                        let ad = LowRankAdapter {
+                            layer_idx: ip,
+                            role: TargetRole::CtrlMlpGain,
+                            key,
+                            out_f: *out_f,
+                            in_f: *in_f,
+                            rank: *rk,
+                            a: a.clone(),
+                            b: b.clone(),
+                        };
+                        *raw = apply_lowrank_to_bf16(raw, &ad, 1.0);
+                        pm.ctrl_mlp_gain_norm = l2_norm(&bf16_bytes_to_f32_vec(raw));
+                        touched_cg = true;
+                        n_patched += 1;
+                    }
+                }
+                if let Some(ref mut raw) = pm.ctrl_mlp_forget_bf16 {
+                    let key = format!("model.llm.layers.{ip}.controllers.mlp.forget_weight");
+                    if let Some((out_f, in_f, rk, a, b)) = prev_map.get(&key) {
+                        let ad = LowRankAdapter {
+                            layer_idx: ip,
+                            role: TargetRole::CtrlMlpForget,
+                            key,
+                            out_f: *out_f,
+                            in_f: *in_f,
+                            rank: *rk,
+                            a: a.clone(),
+                            b: b.clone(),
+                        };
+                        *raw = apply_lowrank_to_bf16(raw, &ad, 1.0);
+                        pm.ctrl_mlp_forget_norm = l2_norm(&bf16_bytes_to_f32_vec(raw));
+                        touched_cf = true;
+                        n_patched += 1;
+                    }
+                }
+                if touched_cd || touched_cg || touched_cf {
+                    engine.patch_layer_ctrl_mlp_weights(
+                        ip,
+                        touched_cd.then(|| pm.ctrl_mlp_down_bf16.as_deref()).flatten(),
+                        touched_cg.then(|| pm.ctrl_mlp_gain_bf16.as_deref()).flatten(),
+                        touched_cf.then(|| pm.ctrl_mlp_forget_bf16.as_deref()).flatten(),
+                    )?;
+                }
+            }
+        }
+        println!(
+            "[Phase 0] Canary references taken from base weights ({n_patched} init_overlay targets applied afterwards) in {:.2}s",
+            t_ref.elapsed().as_secs_f64()
+        );
+    }
+
     let d_u0_sk: Vec<Option<DeviceBuf>> = targets
         .iter()
         .map(|ts| -> Result<Option<DeviceBuf>, Box<dyn std::error::Error>> {
@@ -1406,15 +2073,6 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     gpu_ctx.op = GpuStreamOp::Phase0U0Sketch;
     rebuild_ctx_targets(&mut gpu_ctx, &[], &[], &d_u0_sk, None, None, &[], &[]);
     sample_vram();
-
-    let cal_can_n = canary_seqs.len().min(10);
-    let mut can_ref_lps: Vec<Vec<f32>> = Vec::with_capacity(canary_seqs.len());
-    let mut can_ref_top: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(canary_seqs.len());
-    let mut can_ref_hiddens: Vec<Vec<f32>> = Vec::with_capacity(canary_seqs.len());
-    let mut can_boundaries: Vec<Option<CodaBoundarySnapshot>> = Vec::with_capacity(canary_seqs.len());
-    // `can_routes`: every logical layer pinned. `can_routes_deep`: only layers upstream of Coda.
-    let mut can_routes: Vec<Option<Arc<RouteTrace>>> = Vec::with_capacity(canary_seqs.len());
-    let mut can_routes_deep: Vec<Option<Arc<RouteTrace>>> = Vec::with_capacity(canary_seqs.len());
 
     engine.set_dream_route_record(true);
     for (ci, (ids, p_len)) in canary_seqs.iter().enumerate() {
@@ -1441,13 +2099,20 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         )?;
         let g_out =
             engine.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, &ids[*p_len..], true)?;
-        can_ref_lps.push(g_out.logps);
-        can_ref_top.push((g_out.top_ids, g_out.top_probs));
         can_ref_hiddens.push(subsample_hidden(&cap.final_normed, cap.rows, h, 64));
         can_boundaries.push(cap.coda_boundary);
         let tr = engine.take_dream_route_trace();
-        can_routes_deep.push(tr.as_ref().map(|t| Arc::new(deep_only_trace(t, coda_logical_base))));
-        can_routes.push(tr.map(Arc::new));
+        if ref_base {
+            stage3_can_ref_lps.push(g_out.logps);
+            stage3_can_ref_top.push((g_out.top_ids, g_out.top_probs));
+            stage3_can_routes_deep.push(tr.as_ref().map(|t| Arc::new(deep_only_trace(t, coda_logical_base))));
+            stage3_can_routes.push(tr.map(Arc::new));
+        } else {
+            can_ref_lps.push(g_out.logps);
+            can_ref_top.push((g_out.top_ids, g_out.top_probs));
+            can_routes_deep.push(tr.as_ref().map(|t| Arc::new(deep_only_trace(t, coda_logical_base))));
+            can_routes.push(tr.map(Arc::new));
+        }
     }
     engine.set_dream_route_record(false);
 
@@ -1520,8 +2185,10 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             (kl / a.len().max(1) as f64, dsum / n.max(1) as f64, 100.0 * flips as f64 / n.max(1) as f64)
         };
-        let ref0: Vec<(Vec<u32>, Vec<f32>)> = can_ref_top[..n_diag].to_vec();
-        let ref0_lp: Vec<Vec<f32>> = can_ref_lps[..n_diag].to_vec();
+        let ref0_src = if stage3_can_ref_top.is_empty() { &can_ref_top } else { &stage3_can_ref_top };
+        let ref0_lp_src = if stage3_can_ref_lps.is_empty() { &can_ref_lps } else { &stage3_can_ref_lps };
+        let ref0: Vec<(Vec<u32>, Vec<f32>)> = ref0_src[..n_diag].to_vec();
+        let ref0_lp: Vec<Vec<f32>> = ref0_lp_src[..n_diag].to_vec();
 
         println!("\n=== [tsuki KL-Floor Control] Canary KL with ZERO update applied ({n_diag} anchors) ===");
         let (miss, per) = residency(&engine);
@@ -1577,81 +2244,83 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     // STAGE 1 (FUSED): Single Pass = Pullback + On-GPU Null-Space Q_l + L17 Boundary Cache!
     // =========================================================================
     let t1 = Instant::now();
-    // Exact zero-mean prompt-paired calibration set for Stage 3 & Stage 4:
-    // Previously `.step_by(N / 20)` picked unpaired single trajectories from different groups,
-    // breaking `sum(adv) == 0` centering in Stage 3 block gains and Stage 4 `tau` selection!
-    // Now pick `(best_pass, worst_fail)` pairs from up to 20 evenly strided groups (<= 40 seqs)
-    // with exact centered pair advantages `+-0.5 * (r_win - r_lose)` so `sum(adv) == 0` per prompt!
+    // Exact zero-mean prompt-paired + strided OPSD calibration set for Stage 3 & Stage 4 (up to 32 seqs,
+    // matching Qwen4's `pick_strided` coverage across the entire night including replay!).
     let mut cal_dream_idx: Vec<usize> = Vec::new();
     let mut cal_dream_adv: Vec<f32> = Vec::new();
-    // 1. Add up to 16 (or 24 if pure OPSD) evenly strided OPSD episodes to calibration set
     let opsd_indices: Vec<usize> = dream_seqs
         .iter()
         .enumerate()
         .filter(|(_, s)| s.is_opsd)
         .map(|(i, _)| i)
         .collect();
-    if !opsd_indices.is_empty() {
-        let max_cal_opsd = if rlvr_loaded == 0 { 24usize } else { 12usize };
-        if opsd_indices.len() <= max_cal_opsd {
-            for &di in &opsd_indices {
-                cal_dream_idx.push(di);
-                cal_dream_adv.push(args.opsd_weight);
-            }
-        } else {
-            let n = opsd_indices.len();
-            for i in 0..max_cal_opsd {
-                let di = opsd_indices[(i * (n - 1)) / (max_cal_opsd - 1)];
-                cal_dream_idx.push(di);
-                cal_dream_adv.push(args.opsd_weight);
-            }
-        }
-    }
-    // 2. Add up to 20 (or 12 in hybrid) exact zero-mean RLVR prompt pairs to calibration set
+    // 1. Add up to 16 (or 10 in hybrid) balanced Tool/Code exact zero-mean RLVR prompt pairs
     if rlvr_loaded > 0 {
-        let mut groups_map: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut by_tid: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (di, item) in dream_seqs.iter().enumerate() {
             if !item.is_opsd {
-                groups_map.entry(item.group_idx).or_default().push(di);
+                by_tid.entry(item.task_id.as_str()).or_default().push(di);
             }
         }
-        let mut valid_pairs: Vec<(usize, usize, f32)> = Vec::new();
-        for (_g, idxs) in &groups_map {
-            let mut best_i = None;
-            let mut best_r = f32::NEG_INFINITY;
-            let mut worst_i = None;
-            let mut worst_r = f32::INFINITY;
-            for &di in idxs {
-                let r = dream_seqs[di].r_eff;
-                if r > best_r {
-                    best_r = r;
-                    best_i = Some(di);
-                }
-                if r < worst_r {
-                    worst_r = r;
-                    worst_i = Some(di);
-                }
-            }
-            if let (Some(wi), Some(li)) = (best_i, worst_i) {
-                if wi != li && (best_r - worst_r) > 1e-4 {
-                    valid_pairs.push((wi, li, 0.5 * (best_r - worst_r)));
+        let mut tool_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        let mut code_pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for idxs in by_tid.values() {
+            let best_pos = idxs
+                .iter()
+                .copied()
+                .filter(|&i| dream_seqs[i].adv > 0.0)
+                .max_by(|&a, &b| dream_seqs[a].adv.total_cmp(&dream_seqs[b].adv));
+            let best_neg = idxs
+                .iter()
+                .copied()
+                .filter(|&i| dream_seqs[i].adv < 0.0)
+                .min_by(|&a, &b| dream_seqs[a].adv.total_cmp(&dream_seqs[b].adv));
+            if let (Some(wi), Some(li)) = (best_pos, best_neg) {
+                let ha = 0.5 * (dream_seqs[wi].r_eff - dream_seqs[li].r_eff).max(1e-4);
+                if dream_seqs[wi].is_tool {
+                    tool_pairs.push((wi, li, ha));
+                } else {
+                    code_pairs.push((wi, li, ha));
                 }
             }
         }
-        let max_pairs = if opsd_indices.is_empty() { 20usize } else { 12usize };
-        let chosen_pairs: Vec<(usize, usize, f32)> = if valid_pairs.len() <= max_pairs {
-            valid_pairs
-        } else {
-            let np = valid_pairs.len();
-            (0..max_pairs)
-                .map(|i| valid_pairs[(i * (np - 1)) / (max_pairs - 1)])
-                .collect()
+        let max_pairs: usize = if opsd_indices.is_empty() { 16 } else { 10 };
+        let half = max_pairs / 2;
+        let take_tool = tool_pairs.len().min(half.max(max_pairs.saturating_sub(code_pairs.len())));
+        let take_code = code_pairs.len().min(max_pairs.saturating_sub(take_tool));
+        let mut pick_pairs = |v: &[(usize, usize, f32)], k: usize| {
+            if k == 0 || v.is_empty() {
+                return;
+            }
+            let stride = v.len() as f64 / k as f64;
+            for j in 0..k {
+                let (wi, li, ha) = v[((j as f64 * stride) as usize).min(v.len() - 1)];
+                cal_dream_idx.push(wi);
+                cal_dream_adv.push(ha);
+                cal_dream_idx.push(li);
+                cal_dream_adv.push(-ha);
+            }
         };
-        for &(wi, li, ha) in &chosen_pairs {
-            cal_dream_idx.push(wi);
-            cal_dream_adv.push(ha);
-            cal_dream_idx.push(li);
-            cal_dream_adv.push(-ha);
+        pick_pairs(&tool_pairs, take_tool);
+        pick_pairs(&code_pairs, take_code);
+    }
+    // 2. Strided OPSD episodes up to 32 total calibration sequences (preserving each episode's `dream_weight`!)
+    if !opsd_indices.is_empty() {
+        let mut picked_opsd = Vec::new();
+        pick_strided(&opsd_indices, 32usize.saturating_sub(cal_dream_idx.len()), &mut picked_opsd);
+        for di in picked_opsd {
+            cal_dream_idx.push(di);
+            cal_dream_adv.push(dream_seqs[di].adv);
+        }
+    }
+    // 3. Fallback when all loaded sequences are non-OPSD waking episodes (e.g., failed/praised fallback only)
+    if cal_dream_idx.is_empty() {
+        let all_idx: Vec<usize> = (0..dream_seqs.len()).collect();
+        let mut picked = Vec::new();
+        pick_strided(&all_idx, 32, &mut picked);
+        for di in picked {
+            cal_dream_idx.push(di);
+            cal_dream_adv.push(dream_seqs[di].adv);
         }
     }
     let mut is_cal_dream = vec![false; dream_seqs.len()];
@@ -1910,12 +2579,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     if opsd_mode || has_opsd {
         drop(critic_feats);
         for item in &mut dream_seqs {
-            if item.is_opsd {
-                if item.token_advs.is_empty() {
-                    item.token_advs = vec![args.opsd_weight; item.logps.len()];
-                }
-            } else {
-                item.token_advs = vec![item.r_eff - item.group_mu; item.logps.len()];
+            if item.token_advs.is_empty() {
+                item.token_advs = vec![item.adv; item.logps.len()];
             }
         }
     } else {
@@ -1948,6 +2613,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         // At kappa=0.0, this reduces identically to Dr. GRPO scalar `r_eff - mu_g`.
         let kappa = args.critic_kappa.clamp(0.0, 1.0);
         for (i, item) in dream_seqs.iter_mut().enumerate() {
+            if item.has_process_adv && item.token_advs.len() == item.logps.len() {
+                continue;
+            }
             let rows = item.logps.len();
             let mut tadv = Vec::with_capacity(rows);
             for t in 0..rows {
@@ -2008,7 +2676,11 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let (q, ka) = qr_reduced(&sk_n, ts.in_f, k_rand);
-        d_q_bases.push(Some(alloc_and_upload_f32(&*backend, &q, stream)?));
+        if ka > 0 {
+            d_q_bases.push(Some(alloc_and_upload_f32(&*backend, &q, stream)?));
+        } else {
+            d_q_bases.push(Some(alloc_and_upload_f32(&*backend, &vec![0.0f32; ts.in_f], stream)?));
+        }
         q_bases_host.push((q, ka));
     }
     drop(u0_bases_host);
@@ -2255,7 +2927,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let t2 = Instant::now();
     let d_g_accs: Vec<Option<DeviceBuf>> = (0..n_targets)
         .map(|ti| -> Result<Option<DeviceBuf>, Box<dyn std::error::Error>> {
-            let k = q_bases_host[ti].1;
+            let k = q_bases_host[ti].1.max(1);
             let buf = backend.alloc_device(k * k * 4)?;
             zero_device_f32(&backend, buf, k * k, stream)?;
             Ok(Some(buf))
@@ -2263,7 +2935,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     let d_r_accs: Vec<Option<DeviceBuf>> = (0..n_targets)
         .map(|ti| -> Result<Option<DeviceBuf>, Box<dyn std::error::Error>> {
-            let k = q_bases_host[ti].1;
+            let k = q_bases_host[ti].1.max(1);
             let out_f = targets[ti].out_f;
             let buf = backend.alloc_device(k * out_f * 4)?;
             zero_device_f32(&backend, buf, k * out_f, stream)?;
@@ -2289,6 +2961,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => 0,
             TargetRole::GateAttn => 1,
             TargetRole::Router => 2,
+            TargetRole::CtrlMlpDown => 3,
+            TargetRole::CtrlMlpGain => 4,
+            TargetRole::CtrlMlpForget => 5,
             TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
         };
         if let Some(slot) = gpu_ctx.phys_targets[ts.ip].iter_mut().find(|s| s.role == role_u8) {
@@ -2393,6 +3068,22 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let (ref q, k) = q_bases_host[ti];
         let g_buf = d_g_accs[ti].unwrap();
         let r_buf = d_r_accs[ti].unwrap();
+        if k == 0 {
+            let _ = backend.free_device(g_buf);
+            let _ = backend.free_device(r_buf);
+            let _ = backend.free_device(d_q_bases[ti].unwrap());
+            adapters.push(LowRankAdapter {
+                key: ts.key.clone(),
+                layer_idx: ts.ip,
+                role: ts.role,
+                out_f: ts.out_f,
+                in_f: ts.in_f,
+                rank: 0,
+                a: Vec::new(),
+                b: Vec::new(),
+            });
+            continue;
+        }
         let mut g = download_f32_from_device(&*backend, g_buf, k * k, stream)?;
         let r_mat = download_f32_from_device(&*backend, r_buf, k * ts.out_f, stream)?;
         let _ = backend.free_device(g_buf);
@@ -2400,7 +3091,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let _ = backend.free_device(d_q_bases[ti].unwrap());
 
         let tr: f32 = (0..k).map(|i| g[i * k + i]).sum();
-        let lam = 0.25 * (tr / k.max(1) as f32).max(1e-4);
+        let ridge_mult = if args.ridge_mult > 0.0 { args.ridge_mult } else { 0.25 };
+        let lam = ridge_mult * (tr / k.max(1) as f32).max(1e-4);
         for i in 0..k {
             g[i * k + i] += lam;
         }
@@ -2414,6 +3106,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => pm.wo_norm,
             TargetRole::GateAttn => pm.gate_norm,
             TargetRole::Router => pm.router_norm,
+            TargetRole::CtrlMlpDown => pm.ctrl_mlp_down_norm,
+            TargetRole::CtrlMlpGain => pm.ctrl_mlp_gain_norm,
+            TargetRole::CtrlMlpForget => pm.ctrl_mlp_forget_norm,
             TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
         };
         let bn = l2_norm(&b);
@@ -2461,8 +3156,14 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut lora_wo: Vec<Option<GpuLoraMatrix>> = vec![None; n_phys];
     let mut lora_gate: Vec<Option<GpuLoraMatrix>> = vec![None; n_phys];
     let mut lora_router: Vec<Option<GpuLoraMatrix>> = vec![None; n_phys];
+    let mut lora_ctrl_down: Vec<Option<GpuLoraMatrix>> = vec![None; n_phys];
+    let mut lora_ctrl_gain: Vec<Option<GpuLoraMatrix>> = vec![None; n_phys];
+    let mut lora_ctrl_forget: Vec<Option<GpuLoraMatrix>> = vec![None; n_phys];
     let mut lora_bufs: Vec<DeviceBuf> = Vec::new();
     for ad in &adapters {
+        if ad.rank == 0 {
+            continue;
+        }
         let da = alloc_and_upload_f32(&*backend, &ad.a, stream)?;
         let db = alloc_and_upload_f32(&*backend, &ad.b, stream)?;
         lora_bufs.push(da);
@@ -2476,6 +3177,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             TargetRole::WoUd => lora_wo[ad.layer_idx] = Some(mat),
             TargetRole::GateAttn => lora_gate[ad.layer_idx] = Some(mat),
             TargetRole::Router => lora_router[ad.layer_idx] = Some(mat),
+            TargetRole::CtrlMlpDown => lora_ctrl_down[ad.layer_idx] = Some(mat),
+            TargetRole::CtrlMlpGain => lora_ctrl_gain[ad.layer_idx] = Some(mat),
+            TargetRole::CtrlMlpForget => lora_ctrl_forget[ad.layer_idx] = Some(mat),
             TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => unreachable!(),
         }
     }
@@ -2485,7 +3189,12 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         wo: lora_wo,
         gate: lora_gate,
         router: lora_router,
+        ctrl_mlp_down: lora_ctrl_down,
+        ctrl_mlp_gain: lora_ctrl_gain,
+        ctrl_mlp_forget: lora_ctrl_forget,
         scales: vec![0.0f32; n_phys],
+        router_scales: vec![0.0f32; n_phys],
+        ctrl_mlp_scales: vec![0.0f32; n_phys],
         pass_masks: vec![0b111u8; n_phys],
         d_z: d_z_lora,
     }));
@@ -2493,61 +3202,139 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     // In `--coda-only` mode, patch BF16 `wo`/`gate` + F32 `router` directly in Stage 3 & Stage 4
     // for 100% bit-for-bit train-serve parity with SmallTide's `DenseOverlay`!
-    // In Full-48L mode, keep F32 Additive LoRA side-branch (zero upload across 54 targets).
+    // In Full-48L mode, keep F32 Additive LoRA side-branch (zero upload across targets).
     let bake_mode = std::cell::Cell::new(args.coda_only);
     let mut active_baked_scales = vec![0.0f32; n_phys];
+    let mut active_baked_rt_scales = vec![0.0f32; n_phys];
+    let mut active_baked_ctrl_scales = vec![0.0f32; n_phys];
 
     let mut set_block_scales = |eng: &mut Inkling2Engine<CudaBackend>,
                                 block_scales: &[f32]|
      -> Result<(), Box<dyn std::error::Error>> {
+        let mut want_attn = vec![0.0f32; n_phys];
+        let mut want_rt = vec![0.0f32; n_phys];
+        let mut want_ctrl = vec![0.0f32; n_phys];
+        for (bi, blk) in blocks.iter().enumerate() {
+            let sc = block_scales[bi];
+            for &ip in &blk.layers {
+                match blk.kind {
+                    BlockKind::Attn => {
+                        want_attn[ip] = sc;
+                        if args.coda_only {
+                            want_rt[ip] = sc;
+                        }
+                    }
+                    BlockKind::Router => want_rt[ip] = sc,
+                    BlockKind::CtrlMlp => want_ctrl[ip] = sc,
+                }
+            }
+        }
         if bake_mode.get() {
             if let Some(lr) = eng.dream_lora_mut() {
                 lr.scales.fill(0.0);
-            }
-            let mut want = vec![0.0f32; n_phys];
-            for (bi, blk) in blocks.iter().enumerate() {
-                let sc = block_scales[bi];
-                for &ip in &blk.layers {
-                    want[ip] = sc;
-                }
+                lr.router_scales.fill(0.0);
+                lr.ctrl_mlp_scales.fill(0.0);
             }
             for &ip in &phys_layers {
-                let sc = want[ip];
-                if (sc - active_baked_scales[ip]).abs() < 1e-8 {
-                    continue;
-                }
+                let sc_a = want_attn[ip];
+                let sc_r = want_rt[ip];
+                let sc_c = want_ctrl[ip];
+                let chg_a = (sc_a - active_baked_scales[ip]).abs() >= 1e-8;
+                let chg_r = (sc_r - active_baked_rt_scales[ip]).abs() >= 1e-8;
+                let chg_c = (sc_c - active_baked_ctrl_scales[ip]).abs() >= 1e-8;
                 let pm = &phys_meta[ip];
-                if sc == 0.0 {
-                    eng.patch_layer_weights(
-                        ip,
-                        Some(&pm.wo_bf16),
-                        Some(&pm.gate_bf16),
-                        Some(&pm.router_f32),
-                    )?;
-                } else {
+                if chg_a || chg_r {
                     let t_idxs = &phys_target_indices[ip];
-                    let wo_p = apply_lowrank_to_bf16(&pm.wo_bf16, &adapters[t_idxs[0]], sc);
-                    let ga_p = apply_lowrank_to_bf16(&pm.gate_bf16, &adapters[t_idxs[1]], sc);
-                    let rt_p = t_idxs
-                        .get(2)
-                        .map(|&ri| apply_lowrank_to_f32(&pm.router_f32, &adapters[ri], sc));
+                    let wo_opt = if chg_a {
+                        if sc_a == 0.0 {
+                            Some(pm.wo_bf16.clone())
+                        } else {
+                            t_idxs
+                                .iter()
+                                .find(|&&ti| adapters[ti].role == TargetRole::WoUd)
+                                .map(|&ti| apply_lowrank_to_bf16(&pm.wo_bf16, &adapters[ti], sc_a))
+                        }
+                    } else {
+                        None
+                    };
+                    let ga_opt = if chg_a {
+                        if sc_a == 0.0 {
+                            Some(pm.gate_bf16.clone())
+                        } else {
+                            t_idxs
+                                .iter()
+                                .find(|&&ti| adapters[ti].role == TargetRole::GateAttn)
+                                .map(|&ti| apply_lowrank_to_bf16(&pm.gate_bf16, &adapters[ti], sc_a))
+                        }
+                    } else {
+                        None
+                    };
+                    let rt_opt = if chg_r {
+                        if sc_r == 0.0 {
+                            Some(pm.router_f32.clone())
+                        } else {
+                            t_idxs
+                                .iter()
+                                .find(|&&ti| adapters[ti].role == TargetRole::Router)
+                                .map(|&ti| apply_lowrank_to_f32(&pm.router_f32, &adapters[ti], sc_r))
+                        }
+                    } else {
+                        None
+                    };
                     eng.patch_layer_weights(
                         ip,
-                        Some(&wo_p),
-                        Some(&ga_p),
-                        rt_p.as_deref(),
+                        wo_opt.as_deref(),
+                        ga_opt.as_deref(),
+                        rt_opt.as_deref(),
                     )?;
+                    active_baked_scales[ip] = sc_a;
+                    active_baked_rt_scales[ip] = sc_r;
                 }
-                active_baked_scales[ip] = sc;
+                if chg_c {
+                    let t_idxs = &phys_target_indices[ip];
+                    let cd_opt = pm.ctrl_mlp_down_bf16.as_ref().and_then(|base| {
+                        if sc_c == 0.0 {
+                            Some(base.clone())
+                        } else {
+                            t_idxs
+                                .iter()
+                                .find(|&&ti| adapters[ti].role == TargetRole::CtrlMlpDown)
+                                .map(|&ti| apply_lowrank_to_bf16(base, &adapters[ti], sc_c))
+                        }
+                    });
+                    let cg_opt = pm.ctrl_mlp_gain_bf16.as_ref().and_then(|base| {
+                        if sc_c == 0.0 {
+                            Some(base.clone())
+                        } else {
+                            t_idxs
+                                .iter()
+                                .find(|&&ti| adapters[ti].role == TargetRole::CtrlMlpGain)
+                                .map(|&ti| apply_lowrank_to_bf16(base, &adapters[ti], sc_c))
+                        }
+                    });
+                    let cf_opt = pm.ctrl_mlp_forget_bf16.as_ref().and_then(|base| {
+                        if sc_c == 0.0 {
+                            Some(base.clone())
+                        } else {
+                            t_idxs
+                                .iter()
+                                .find(|&&ti| adapters[ti].role == TargetRole::CtrlMlpForget)
+                                .map(|&ti| apply_lowrank_to_bf16(base, &adapters[ti], sc_c))
+                        }
+                    });
+                    eng.patch_layer_ctrl_mlp_weights(
+                        ip,
+                        cd_opt.as_deref(),
+                        cg_opt.as_deref(),
+                        cf_opt.as_deref(),
+                    )?;
+                    active_baked_ctrl_scales[ip] = sc_c;
+                }
             }
         } else if let Some(lr) = eng.dream_lora_mut() {
-            lr.scales.fill(0.0);
-            for (bi, blk) in blocks.iter().enumerate() {
-                let sc = block_scales[bi];
-                for &ip in &blk.layers {
-                    lr.scales[ip] = sc;
-                }
-            }
+            lr.scales.copy_from_slice(&want_attn);
+            lr.router_scales.copy_from_slice(&want_rt);
+            lr.ctrl_mlp_scales.copy_from_slice(&want_ctrl);
         }
         Ok(())
     };
@@ -2562,19 +3349,38 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         true
     };
 
-    // Helper: measure Canary KL on first `n_can` anchors (uses L17 boundary cache automatically when possible!)
-    let eval_can_kl = |eng: &mut Inkling2Engine<CudaBackend>,
-                       n_can: usize,
-                       use_coda_cache: bool,
-                       route_mode: u8|
-     -> Result<f64, Box<dyn std::error::Error>> {
-        let mut kl_sum = 0.0f64;
+    // Stage 3 incremental references (overlaid weights when `--canary-ref-base` is active, else `can_ref_*`).
+    let s3_can_ref_lps: &[Vec<f32>] = if stage3_can_ref_lps.is_empty() { &can_ref_lps } else { &stage3_can_ref_lps };
+    let s3_can_ref_top: &[(Vec<u32>, Vec<f32>)] = if stage3_can_ref_top.is_empty() { &can_ref_top } else { &stage3_can_ref_top };
+    let s3_can_routes: &[Option<Arc<RouteTrace>>] = if stage3_can_routes.is_empty() { &can_routes } else { &stage3_can_routes };
+    let s3_can_routes_deep: &[Option<Arc<RouteTrace>>] = if stage3_can_routes_deep.is_empty() { &can_routes_deep } else { &stage3_can_routes_deep };
+
+    // Helper: measure token-weighted Canary `(kl_full, kl_tok1, top8_flip)` on first `n_can` anchors
+    // using the exact same `compute_canary_kl` estimator as Qwen4 (and L17 boundary cache when safe!).
+    let eval_can_metrics = |eng: &mut Inkling2Engine<CudaBackend>,
+                            n_can: usize,
+                            use_coda_cache: bool,
+                            route_mode: u8,
+                            ref_lps: &[Vec<f32>],
+                            ref_top: &[(Vec<u32>, Vec<f32>)],
+                            ref_routes: &[Option<Arc<RouteTrace>>],
+                            ref_routes_deep: &[Option<Arc<RouteTrace>>]|
+     -> Result<(f64, f64, f64), Box<dyn std::error::Error>> {
+        let mut sum_kl_full = 0.0f64;
+        let mut sum_kl_tok1 = 0.0f64;
+        let mut n_toks = 0usize;
+        let mut sum_flip = 0.0f64;
+        let mut n_flip = 0usize;
+        let record_live = route_mode == 0 && !use_coda_cache;
+        if record_live {
+            eng.set_dream_route_record(true);
+        }
         for ci in 0..n_can {
             let (ref ids, p_len) = canary_seqs[ci];
             // 0 = live Top-8, 1 = upstream-of-Coda pinned (the guard), 2 = every layer pinned.
             eng.set_dream_route_replay(match route_mode {
-                1 => can_routes_deep[ci].clone(),
-                2 => can_routes[ci].clone(),
+                1 => ref_routes_deep[ci].clone(),
+                2 => ref_routes[ci].clone(),
                 _ => None,
             });
             let tap_cfg = DreamTapConfig {
@@ -2598,17 +3404,51 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             };
             eng.set_dream_route_replay(None);
             let g_out = eng.unembed_logp_ent_top64_with_scratch(&unembed_sc, &cap.final_normed, &ids[p_len..], true)?;
-            let (ref r_ids, ref r_probs) = can_ref_top[ci];
-            let seq_kl = compute_top64_forward_kl(
+            let (ref r_ids, ref r_probs) = ref_top[ci];
+            let (kf, kt, nt) = compute_canary_kl(
+                &ref_lps[ci],
+                &g_out.logps,
                 r_ids,
                 r_probs,
                 &g_out.top_ids,
                 &g_out.top_probs,
-                g_out.logps.len(),
             );
-            kl_sum += seq_kl;
+            sum_kl_full += kf;
+            sum_kl_tok1 += kt;
+            n_toks += nt;
+            if record_live {
+                if let (Some(tr), Some(rf)) = (eng.take_dream_route_trace(), ref_routes[ci].as_ref()) {
+                    sum_flip += rf.set_flip_fraction(&tr);
+                    n_flip += 1;
+                }
+            }
         }
-        Ok(kl_sum / n_can.max(1) as f64)
+        if record_live {
+            eng.set_dream_route_record(false);
+        }
+        let kl_full = sum_kl_full / n_toks.max(1) as f64;
+        let kl_tok1 = sum_kl_tok1 / n_toks.max(1) as f64;
+        let flip = if n_flip > 0 { sum_flip / n_flip as f64 } else { 0.0 };
+        Ok((kl_full, kl_tok1, flip))
+    };
+
+    // Convenience wrapper using `can_ref_*` (returns `kl_full.max(kl_tok1)` for legacy A/B diagnostics).
+    let eval_can_kl = |eng: &mut Inkling2Engine<CudaBackend>,
+                       n_can: usize,
+                       use_coda_cache: bool,
+                       route_mode: u8|
+     -> Result<f64, Box<dyn std::error::Error>> {
+        let (kf, kt, _) = eval_can_metrics(
+            eng,
+            n_can,
+            use_coda_cache,
+            route_mode,
+            s3_can_ref_lps,
+            s3_can_ref_top,
+            s3_can_routes,
+            s3_can_routes_deep,
+        )?;
+        Ok(kf.max(kt))
     };
 
     // =========================================================================
@@ -2740,8 +3580,13 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         // Match Dr. GRPO zero-length-bias weighting + exact zero-mean paired calibration advantage!
         let seq_norm = 1024.0f32 / (item.weights.len().max(1) as f32);
         let c_adv = cal_dream_adv[ci];
-        for &wt in &item.weights {
-            a_vec.push(c_adv);
+        for (ti, &wt) in item.weights.iter().enumerate() {
+            let ta = if item.has_process_adv && ti < item.token_advs.len() {
+                item.token_advs[ti]
+            } else {
+                c_adv
+            };
+            a_vec.push(ta);
             w_vec.push(wt * seq_norm);
         }
     }
@@ -2788,7 +3633,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
             set_block_scales(&mut engine, &sc)?;
 
             let mut raw_dh = Vec::with_capacity(n_can_dim);
-            let mut kl_sum = 0.0f64;
+            let mut sum_kl_full = 0.0f64;
+            let mut sum_kl_tok1 = 0.0f64;
+            let mut n_can_toks = 0usize;
             for ci in 0..cal_can_n {
                 let (ref ids, p_len) = canary_seqs[ci];
                 let tap_cfg = DreamTapConfig {
@@ -2801,7 +3648,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     moe_tmp_min_logical: coda_logical_base,
                     pass_patch: None,
                 };
-                engine.set_dream_route_replay(if frozen_routes { can_routes_deep[ci].clone() } else { None });
+                engine.set_dream_route_replay(if frozen_routes { s3_can_routes_deep[ci].clone() } else { None });
                 let cap = match (use_cache, can_boundaries[ci].as_ref()) {
                     (true, Some(bnd)) => engine.prefill_from_coda_boundary(ids, tap_cfg, bnd)?,
                     _ => engine.prefill_with_dream_tap(ids, tap_cfg)?,
@@ -2813,21 +3660,27 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                     &ids[p_len..],
                     true,
                 )?;
-                let (ref r_ids, ref r_probs) = can_ref_top[ci];
-                kl_sum += compute_top64_forward_kl(
+                let (ref r_ids, ref r_probs) = s3_can_ref_top[ci];
+                let (kf, kt, nt) = compute_canary_kl(
+                    &s3_can_ref_lps[ci],
+                    &g_out.logps,
                     r_ids,
                     r_probs,
                     &g_out.top_ids,
                     &g_out.top_probs,
-                    g_out.logps.len(),
                 );
+                sum_kl_full += kf;
+                sum_kl_tok1 += kt;
+                n_can_toks += nt;
 
                 let hs = subsample_hidden(&cap.final_normed, cap.rows, h, 64);
                 for (&hn, &ho) in hs.iter().zip(can_ref_hiddens[ci].iter()) {
                     raw_dh.push(hn - ho);
                 }
             }
-            let probe_kl = (kl_sum / cal_can_n.max(1) as f64).max(1e-8);
+            let probe_kl_full = sum_kl_full / n_can_toks.max(1) as f64;
+            let probe_kl_t1 = sum_kl_tok1 / n_can_toks.max(1) as f64;
+            let probe_kl = probe_kl_full.max(probe_kl_t1).max(1e-8);
 
             // Size the probe by its measured KL instead of a hand-tuned per-depth eps: Coda blocks
             // land in the linear regime; upstream blocks get a budget-scale probe whose excess KL
@@ -3130,14 +3983,30 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        // Scale gamma_phys_unit so that the predicted quadratic Canary KL at tau=1.0 equals 0.55 * max_can_kl!
+        // Prune negligible (<2% KL-share) noise blocks (matches Qwen4) so tiny early-layer scales
+        // do not wake up 48-layer looped MoE top-8 routing cascades for practically zero gain.
+        let mut u_prune: Vec<f64> = (0..n_blk)
+            .map(|i| gamma_raw[i] * h_mat[i * n_blk + i].max(0.0).sqrt())
+            .collect();
+        let pruned = prune_small_kl_blocks(&mut u_prune, 0.02);
+        if !pruned.is_empty() {
+            for &(bi, _) in &pruned {
+                gamma_raw[bi] = 0.0;
+            }
+            let desc: Vec<String> = pruned
+                .iter()
+                .map(|&(bi, pct)| format!("{}({:.1}%)", blocks[bi].name, pct * 100.0))
+                .collect();
+            println!("[Stage 3] pruned negligible blocks (<2% KL share): {}", desc.join(" "));
+        }
+        // Scale gamma_phys_unit so that the predicted quadratic Canary KL at tau=1.0 equals max_can_kl!
         let mut pred_kl = 0.0f64;
         for i in 0..n_blk {
             for j in 0..n_blk {
                 pred_kl += gamma_raw[i] * h_mat[i * n_blk + j] * gamma_raw[j];
             }
         }
-        let target_kl = (args.max_can_kl as f64) * 0.55;
+        let target_kl = args.max_can_kl as f64;
         let unit_mult = if pred_kl > 1e-16 {
             (target_kl / pred_kl).sqrt()
         } else {
@@ -3170,15 +4039,23 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 h_mat[j * n_blk + i] = val;
             }
         }
-        let gamma_kl_raw = solve_nnqp(&h_mat, &rhs, n_blk, 800);
+        let mut gamma_kl_raw = solve_nnqp(&h_mat, &rhs, n_blk, 800);
+        let pruned = prune_small_kl_blocks(&mut gamma_kl_raw, 0.02);
+        if !pruned.is_empty() {
+            let desc: Vec<String> = pruned
+                .iter()
+                .map(|&(bi, pct)| format!("{}({:.1}%)", blocks[bi].name, pct * 100.0))
+                .collect();
+            println!("[Stage 3] pruned negligible blocks (<2% KL share): {}", desc.join(" "));
+        }
         let kl_l2 = (gamma_kl_raw.iter().map(|v| v * v).sum::<f64>()).sqrt();
-        let target_sqrt_kl_at_tau1 = (args.max_can_kl as f64 * 0.55).sqrt();
-        let kl_sum_w: f64 = gamma_kl_raw.iter().sum();
+        let target_sqrt_kl_at_tau1 = (args.max_can_kl as f64).sqrt();
+        let kl_sq_sum: f64 = gamma_kl_raw.iter().map(|v| v * v).sum();
         for i in 0..n_blk {
             if kl_l2 > 1e-12 {
                 let g_kl = (gamma_kl_raw[i] / kl_l2) * target_sqrt_kl_at_tau1;
                 gamma_phys_unit[i] = (g_kl * kl_unit_scales[i]) as f32;
-                gamma_kl_share[i] = gamma_kl_raw[i] / kl_sum_w.max(1e-12);
+                gamma_kl_share[i] = (gamma_kl_raw[i] * gamma_kl_raw[i]) / kl_sq_sum.max(1e-18);
             }
         }
     }
@@ -3196,23 +4073,24 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // =========================================================================
-    // STAGE 4: Hard KL-Guarded Ray Line Search (early KL short-circuit + midpoint!)
+    // STAGE 4: Hard KL-Guarded Ray Line Search + Step Scale + Floor-Calibrated Live Audit!
     // =========================================================================
     let t4 = Instant::now();
-    let eval_can_n = canary_seqs.len().min(10);
-    let taus: &[f32] = if args.coda_only || frozen_routes {
-        &[0.25, 0.50, 1.00, 1.50, 2.00, 2.50]
-    } else {
-        &[0.35, 0.65, 1.00, 1.40, 1.90, 2.50]
-    };
+    let eval_can_n = canary_seqs.len();
+    let live_gate = args.max_live_can_kl > 0.0 && frozen_routes;
+    let mut taus: Vec<f32> = vec![0.125, 0.25, 0.4, 0.6, 0.8, 1.0, 1.25, 1.6, 2.0, 2.6];
+    if live_gate {
+        // Live-route KL can bind earlier than frozen KL: give the search smaller steps (matches Qwen4).
+        taus.splice(0..0, [0.03, 0.0625]);
+    }
     let mut best_tau = 0.0f32;
-    let mut best_surr = 0.0f32;
-    let mut best_kl = 0.0f32;
-    let mut last_ok_tau = 0.0f32;
-    let mut first_fail_tau: Option<f32> = None;
+    let mut best_surr = 0.0f64;
+    let mut best_kl_full = 0.0f64;
+    let mut best_kl_t1 = 0.0f64;
+    let mut best_flip = 0.0f64;
 
-    // Re-roll floor of the COMBINED direction (two placebo draws at ~1/1000 step). It is zero
-    // when only Coda moves. `--kl-floor-credit` decides how much of it the guard forgives.
+    // Re-roll floor of the COMBINED direction under frozen routes (two placebo draws at ~1/1000 step).
+    // Zero when only Coda moves. `--kl-floor-credit` decides how much of it the frozen guard forgives.
     let mut comb_floor = 0.0f64;
     if frozen_routes && !is_coda_only_scales(&gamma_phys_unit) {
         for &f in &[1.0e-3f32, 2.0e-3] {
@@ -3222,24 +4100,13 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
     }
-    let floor_credit = (args.kl_floor_credit.clamp(0.0, 1.0) as f64 * comb_floor) as f32;
+    let floor_credit = (args.kl_floor_credit.clamp(0.0, 1.0) as f64) * comb_floor;
 
-    let mut eval_tau = |eng: &mut Inkling2Engine<CudaBackend>,
-                        tau: f32|
-     -> Result<(bool, f32, f32), Box<dyn std::error::Error>> {
-        let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| tau * g).collect();
-        let use_cache = is_coda_only_scales(&sc);
-        set_block_scales(eng, &sc)?;
-
-        let mean_kl = eval_can_kl(eng, eval_can_n, use_cache, if frozen_routes { 1 } else { 0 })? as f32;
-        if mean_kl - floor_credit > args.max_can_kl {
-            println!(
-                "  tau={:4.2} | surr_all=  (skip) | can_k3_kl={:.6} | SKIP_KL",
-                tau, mean_kl
-            );
-            return Ok((false, 0.0, mean_kl));
-        }
-
+    // Measure calibration objective gain (matches Qwen4's Huberized RLVR + OPSD Forward-KL reduction).
+    let eval_cal_gain = |eng: &mut Inkling2Engine<CudaBackend>,
+                         use_cache: bool,
+                         use_frozen: bool|
+     -> Result<f64, Box<dyn std::error::Error>> {
         let mut surr_sum = 0.0f64;
         for (ci, &di) in cal_dream_idx.iter().enumerate() {
             let item = &dream_seqs[di];
@@ -3253,7 +4120,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 moe_tmp_min_logical: coda_logical_base,
                 pass_patch: None,
             };
-            eng.set_dream_route_replay(if frozen_routes { dream_routes[di].clone() } else { None });
+            eng.set_dream_route_replay(if use_frozen { dream_routes[di].clone() } else { None });
             let cap = if use_cache {
                 if let Some(ref bnd) = dream_boundaries[di] {
                     eng.prefill_from_coda_boundary(&item.ids, tap_cfg, bnd)?
@@ -3264,143 +4131,292 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
                 eng.prefill_with_dream_tap(&item.ids, tap_cfg)?
             };
             eng.set_dream_route_replay(None);
+            let want_t64 = item.is_opsd && !item.teacher_top_ids.is_empty();
             let g_out = eng.unembed_logp_ent_top64_with_scratch(
                 &unembed_sc,
                 &cap.final_normed,
                 &item.ids[item.p_len..],
-                item.is_opsd && item.passed,
+                want_t64,
             )?;
-            let mut seq_s = 0.0f64;
-            if item.is_opsd && item.passed {
+            let nr = g_out.logps.len();
+            if want_t64 {
                 let new_kls = compute_top64_forward_kl_per_token(
                     &item.teacher_top_ids,
                     &item.teacher_top_probs,
                     &g_out.top_ids,
                     &g_out.top_probs,
-                    g_out.logps.len(),
+                    nr,
                 );
-                let w_opsd = cal_dream_adv[ci] as f64;
+                let mut sum_dkl = 0.0f64;
                 for (&bk, &nk) in item.base_teacher_kl.iter().zip(new_kls.iter()) {
-                    seq_s += w_opsd * (bk - nk) as f64;
+                    sum_dkl += ((bk - nk) as f64).clamp(-0.5, 0.5);
                 }
-            } else if item.is_opsd {
-                for ((&nlp, &olp), &ta) in g_out.logps.iter().zip(item.logps.iter()).zip(item.token_advs.iter()) {
-                    let adv = ta as f64;
-                    let ratio = ((nlp - olp) as f64).clamp(-8.0, 8.0).exp();
-                    let clipped = ratio.clamp(0.8, 1.28);
-                    seq_s += (ratio * adv).min(clipped * adv) - adv;
-                }
+                surr_sum += (cal_dream_adv[ci] as f64) * (sum_dkl / nr.max(1) as f64);
             } else {
                 let adv = cal_dream_adv[ci] as f64;
-                for (&nlp, &olp) in g_out.logps.iter().zip(item.logps.iter()) {
-                    let ratio = ((nlp - olp) as f64).clamp(-8.0, 8.0).exp();
-                    let clipped = ratio.clamp(0.8, 1.28);
-                    seq_s += (ratio * adv).min(clipped * adv) - adv;
+                let mut sum_g = 0.0f64;
+                for i in 0..nr {
+                    let d = ((g_out.logps[i] - item.logps[i]) as f64).clamp(-0.5, 0.5);
+                    let w = item.weights[i] as f64;
+                    let ta = if item.has_process_adv && i < item.token_advs.len() {
+                        item.token_advs[i] as f64
+                    } else {
+                        adv
+                    };
+                    sum_g += ta * w * d;
                 }
+                surr_sum += sum_g / nr.max(1) as f64;
             }
-            surr_sum += seq_s / g_out.logps.len().max(1) as f64;
         }
-        let mean_surr = (surr_sum / cal_dream_idx.len().max(1) as f64) as f32;
-        println!(
-            "  tau={:4.2} | surr_all={:+.6} | can_k3_kl={:.6} | OK",
-            tau, mean_surr, mean_kl
-        );
-        Ok((true, mean_surr, mean_kl))
+        Ok(surr_sum / cal_dream_idx.len().max(1) as f64)
     };
 
     println!(
-        "[tsuki] Stage 4 (Ray Line Search, hard {} Canary KL <= {:.4}; re-roll floor of this direction={:.6}, forgiven={:.6}):",
-        if frozen_routes { "upstream-pinned" } else { "live" },
+        "[Stage 4] Hard Canary KL ray line search (max_can_kl={:.5}, eval_routes={}; frozen floor={:.6}, forgiven={:.6})...",
         args.max_can_kl,
+        if frozen_routes { "frozen + live audit" } else { "live" },
         comb_floor,
         floor_credit
     );
-    for &tau in taus {
-        let (ok, mean_surr, mean_kl) = eval_tau(&mut engine, tau)?;
-        if ok {
-            last_ok_tau = tau;
-            if mean_surr > best_surr + 1e-6 {
-                best_surr = mean_surr;
-                best_tau = tau;
-                best_kl = mean_kl;
-            }
+    if ref_base {
+        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+        let (zkf, zkt, _) = eval_can_metrics(
+            &mut engine,
+            eval_can_n,
+            false,
+            if frozen_routes { 1 } else { 0 },
+            &can_ref_lps,
+            &can_ref_top,
+            &can_routes,
+            &can_routes_deep,
+        )?;
+        println!(
+            "  tau=0.000 (init_overlay vs base): can_kl_full={:.6}  can_kl_t1={:.6}",
+            zkf, zkt
+        );
+    }
+
+    // Measure Inkling-2-Mini's discrete MoE routing butterfly-effect floor for THIS exact active
+    // block mask at tau = 1e-5 (~1e-7 relative weight perturbation, zero real learning step).
+    // Measured against `s3_can_ref_*` (overlaid weights) so under `--canary-ref-base` prior-night
+    // drift from base is NOT subtracted out (matches Qwen4).
+    let mut live_floor_kl_full = 0.0f64;
+    let mut live_floor_kl_t1 = 0.0f64;
+    let mut live_floor_flip = 0.0f64;
+    let has_active_blocks = gamma_phys_unit.iter().any(|&x| x.abs() > 1e-8);
+    if frozen_routes && has_active_blocks {
+        let sc_floor: Vec<f32> = gamma_phys_unit.iter().map(|&g| g * 1.0e-5).collect();
+        let use_cache_f = is_coda_only_scales(&sc_floor);
+        set_block_scales(&mut engine, &sc_floor)?;
+        let (fkf, fkt, ffl) = eval_can_metrics(
+            &mut engine,
+            eval_can_n,
+            use_cache_f,
+            0,
+            s3_can_ref_lps,
+            s3_can_ref_top,
+            s3_can_routes,
+            s3_can_routes_deep,
+        )?;
+        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+        live_floor_kl_full = fkf;
+        live_floor_kl_t1 = fkt;
+        live_floor_flip = ffl;
+        println!(
+            "  [Stage 4 Live-Route Floor] tau=1e-5: floor_kl_full={:.6}  floor_kl_t1={:.6}  top8_flip={:.2}%",
+            live_floor_kl_full,
+            live_floor_kl_t1,
+            live_floor_flip * 100.0
+        );
+    }
+
+    for &tau in &taus {
+        let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| tau * g).collect();
+        let use_cache = is_coda_only_scales(&sc);
+        set_block_scales(&mut engine, &sc)?;
+
+        let (kl_full, kl_t1, flip) = eval_can_metrics(
+            &mut engine,
+            eval_can_n,
+            use_cache,
+            if frozen_routes { 1 } else { 0 },
+            &can_ref_lps,
+            &can_ref_top,
+            &can_routes,
+            &can_routes_deep,
+        )?;
+        let kl_eff = kl_full.max(kl_t1);
+        let mut ok = (kl_eff - floor_credit) <= args.max_can_kl as f64;
+
+        let mut live_note = String::new();
+        if live_gate {
+            let (lkf, lkt, lfl) = eval_can_metrics(
+                &mut engine,
+                eval_can_n,
+                use_cache,
+                0,
+                &can_ref_lps,
+                &can_ref_top,
+                &can_routes,
+                &can_routes_deep,
+            )?;
+            let excess_lkf = (lkf - live_floor_kl_full).max(0.0);
+            let live_ok = excess_lkf <= args.max_live_can_kl as f64;
+            ok &= live_ok;
+            live_note = format!(
+                "  live_kl_full={:.6} (excess={:.6})  live_kl_t1={:.6}  top8_flip={:.2}%{}",
+                lkf,
+                excess_lkf,
+                lkt,
+                lfl * 100.0,
+                if live_ok { "" } else { "  OVER_LIVE_KL" }
+            );
+        }
+
+        let gain = if ok {
+            eval_cal_gain(&mut engine, use_cache, frozen_routes)?
         } else {
-            first_fail_tau = Some(tau);
-            break;
+            0.0
+        };
+        println!(
+            "  tau={:.3}: gain={:+.5}  can_kl_full={:.6}  can_kl_t1={:.6}  flip={:.2}%  {}{}",
+            tau,
+            gain,
+            kl_full,
+            kl_t1,
+            flip * 100.0,
+            if ok { "OK" } else { "OVER_KL" },
+            live_note
+        );
+        if ok && gain > best_surr {
+            best_tau = tau;
+            best_surr = gain;
+            best_kl_full = kl_full;
+            best_kl_t1 = kl_t1;
+            best_flip = flip;
         }
     }
-    // 2-step bisection at the exact KL frontier when we have a bracket [last_ok_tau, first_fail_tau]
-    if let Some(mut hi_tau) = first_fail_tau {
-        let mut lo_tau = last_ok_tau;
-        for _ in 0..2 {
-            if lo_tau > 0.0 && (hi_tau - lo_tau) >= 0.12 {
-                let mid_tau = 0.5 * (lo_tau + hi_tau);
-                let (ok, mean_surr, mean_kl) = eval_tau(&mut engine, mid_tau)?;
-                if ok {
-                    lo_tau = mid_tau;
-                    if mean_surr > best_surr + 1e-6 {
-                        best_surr = mean_surr;
-                        best_tau = mid_tau;
-                        best_kl = mean_kl;
-                    }
-                } else {
-                    hi_tau = mid_tau;
-                }
-            } else {
+
+    // Brake (matches Qwen4): a night moves only part of the way to the best step it found, so
+    // learning comes from many nights, each a little, rather than from one night as far as it can go.
+    let step_scale = args.step_scale.clamp(0.0, 1.0);
+    if best_tau > 0.0 && step_scale < 1.0 {
+        let orig_tau = best_tau;
+        best_tau *= step_scale;
+        let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| best_tau * g).collect();
+        let use_cache = is_coda_only_scales(&sc);
+        set_block_scales(&mut engine, &sc)?;
+        let (skf, skt, sfl) = eval_can_metrics(
+            &mut engine,
+            eval_can_n,
+            use_cache,
+            if frozen_routes { 1 } else { 0 },
+            &can_ref_lps,
+            &can_ref_top,
+            &can_routes,
+            &can_routes_deep,
+        )?;
+        let sg = eval_cal_gain(&mut engine, use_cache, frozen_routes)?;
+        best_surr = sg;
+        best_kl_full = skf;
+        best_kl_t1 = skt;
+        best_flip = sfl;
+        println!(
+            "  [Stage 4] step scale {step_scale:.2}: tau {orig_tau:.3} -> {best_tau:.3}  (gain={sg:+.5}  can_kl_full={skf:.6}  can_kl_t1={skt:.6})"
+        );
+    }
+
+    // Floor-calibrated Live-Route Audit with 4 x 0.5x backoff (exact parity with Qwen4):
+    // guards against actual divergence (`live_gain <= 0` or excess live KL above the tau=1e-5
+    // discrete MoE routing floor exceeding `max(0.012, 8 * max_can_kl)`).
+    let mut live_audit_gain = best_surr;
+    let mut live_audit_kl_full = best_kl_full;
+    let mut live_audit_kl_t1 = best_kl_t1;
+    let mut live_audit_flip = best_flip;
+    let mut live_audit_kl_excess = best_kl_full;
+    let mut live_audit_kl_t1_excess = best_kl_t1;
+    let live_kl_cap = ((args.max_can_kl as f64) * 8.0).max(0.012);
+    if best_tau > 0.0 && frozen_routes {
+        let mut cur_tau = best_tau;
+        for _attempt in 0..4 {
+            let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| cur_tau * g).collect();
+            let use_cache = is_coda_only_scales(&sc);
+            set_block_scales(&mut engine, &sc)?;
+            let (lkf, lkt, lfl) = eval_can_metrics(
+                &mut engine,
+                eval_can_n,
+                use_cache,
+                0,
+                &can_ref_lps,
+                &can_ref_top,
+                &can_routes,
+                &can_routes_deep,
+            )?;
+            let lg = eval_cal_gain(&mut engine, use_cache, false)?;
+            live_audit_gain = lg;
+            live_audit_kl_full = lkf;
+            live_audit_kl_t1 = lkt;
+            live_audit_flip = lfl;
+            live_audit_kl_excess = (lkf - live_floor_kl_full).max(0.0);
+            live_audit_kl_t1_excess = (lkt - live_floor_kl_t1).max(0.0);
+            let live_ok = lg > 0.0
+                && live_audit_kl_excess <= live_kl_cap
+                && live_audit_kl_t1_excess <= live_kl_cap * 2.5;
+            println!(
+                "[Stage 4 Live-Route Audit] tau={:.3}: gain={:+.5}  live_kl_full={:.6} (excess={:.6})  live_kl_t1={:.6} (excess={:.6})  top8_flip={:.2}%  {}",
+                cur_tau,
+                lg,
+                lkf,
+                live_audit_kl_excess,
+                lkt,
+                live_audit_kl_t1_excess,
+                lfl * 100.0,
+                if live_ok { "SAFE" } else { "BACKOFF_0.5X" }
+            );
+            best_tau = cur_tau;
+            if live_ok {
                 break;
             }
+            cur_tau *= 0.5;
         }
+        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+    }
+
+    // Optional BF16-baked placebo diagnostic when `--export-placebo` is set.
+    let mut audit_placebo_bake_live = f64::NAN;
+    if frozen_routes && best_tau > 0.0 && args.placebo_scale > 0.0 && !bake_mode.get() {
+        let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| best_tau * g).collect();
+        let use_cache = is_coda_only_scales(&sc);
+        bake_mode.set(true);
+        let sc_p: Vec<f32> = sc.iter().map(|&v| v * args.placebo_scale).collect();
+        set_block_scales(&mut engine, &sc_p)?;
+        let (pkf, pkt, _) = eval_can_metrics(
+            &mut engine,
+            eval_can_n,
+            use_cache,
+            0,
+            &can_ref_lps,
+            &can_ref_top,
+            &can_routes,
+            &can_routes_deep,
+        )?;
+        audit_placebo_bake_live = pkf.max(pkt);
+        println!(
+            "[tsuki] Audit: BF16-baked placebo ({}x step) live KL={:.6}",
+            args.placebo_scale, audit_placebo_bake_live
+        );
+        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
+        bake_mode.set(false);
     }
     println!(
-        "[tsuki] Stage 4 done in {:.2}s | selected tau={:.2} (surr={:+.6}, KL={:.6})",
+        "[tsuki] Stage 4 done in {:.2}s | selected tau={:.3} (cal_gain={:+.5}, live_gain={:+.5}, live_KL={:.6}, excess={:.6})",
         t4.elapsed().as_secs_f64(),
         best_tau,
         best_surr,
-        best_kl
+        live_audit_gain,
+        live_audit_kl_full,
+        live_audit_kl_excess
     );
-
-    // =========================================================================
-    // POST-SELECTION AUDIT (frozen-route mode): what does the chosen step look like with live
-    // routing, how much of that is step-size-independent jitter, and does it survive the BF16
-    // bake that SmallTide's `DenseOverlay` applies at serve time?
-    // =========================================================================
-    let mut audit_kl_live = f64::NAN;
-    let mut audit_kl_floor = f64::NAN;
-    let mut audit_bake: Option<(bool, f32, f32)> = None;
-    let mut audit_placebo_bake_live = f64::NAN;
-    if frozen_routes && best_tau > 0.0 {
-        let sc: Vec<f32> = gamma_phys_unit.iter().map(|&g| best_tau * g).collect();
-        let use_cache = is_coda_only_scales(&sc);
-        if !bake_mode.get() {
-            // Entering bake mode zeroes the F32 side-branch; leaving it must first restore the
-            // original BF16 weights (done by the zero-scale call while still in bake mode).
-            println!("[tsuki] Audit: BF16-baked weights (serve-time parity) at tau={:.2}:", best_tau);
-            bake_mode.set(true);
-            audit_bake = Some(eval_tau(&mut engine, best_tau)?);
-            if args.placebo_scale > 0.0 {
-                // The exported placebo as SmallTide will serve it: BF16-baked, live routing.
-                let sc_p: Vec<f32> = sc.iter().map(|&v| v * args.placebo_scale).collect();
-                set_block_scales(&mut engine, &sc_p)?;
-                audit_placebo_bake_live = eval_can_kl(&mut engine, eval_can_n, use_cache, 0)?;
-                println!(
-                    "[tsuki] Audit: BF16-baked placebo ({}x step) live KL={:.6}",
-                    args.placebo_scale, audit_placebo_bake_live
-                );
-            }
-            set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
-            bake_mode.set(false);
-        }
-        set_block_scales(&mut engine, &sc)?;
-        audit_kl_live = eval_can_kl(&mut engine, eval_can_n, use_cache, 0)?;
-        let sc_tiny: Vec<f32> = sc.iter().map(|&v| v * 1.0e-3).collect();
-        set_block_scales(&mut engine, &sc_tiny)?;
-        audit_kl_floor = eval_can_kl(&mut engine, eval_can_n, use_cache, 0)?;
-        set_block_scales(&mut engine, &vec![0.0f32; n_blk])?;
-        println!(
-            "[tsuki] Audit: guard KL={:.6} | live KL={:.6} | live KL of the SAME direction at 1/1000 step (re-roll floor)={:.6}",
-            best_kl, audit_kl_live, audit_kl_floor
-        );
-    }
 
     // Clean up F32 LoRA side-branch & reusable unembed scratch GPU buffers
     engine.set_dream_lora(None);
@@ -3418,16 +4434,31 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
     let unique_tok_per_s = total_unique_tokens as f64 / train_s.max(1e-6);
 
     // 5. Export SmallTide-native BF16 overlay.safetensors (stacking onto `--init-overlay` when provided!)
-    let mut layer_scale: HashMap<usize, f32> = HashMap::new();
+    let mut layer_scale: HashMap<(usize, BlockKind), f32> = HashMap::new();
     for (bi, blk) in blocks.iter().enumerate() {
         let sc = best_tau * gamma_phys_unit[bi];
         for &ip in &blk.layers {
-            layer_scale.insert(ip, sc);
+            layer_scale.insert((ip, blk.kind), sc);
+            if args.coda_only && blk.kind == BlockKind::Attn {
+                layer_scale.insert((ip, BlockKind::Router), sc);
+            }
         }
     }
     let raw_scales: Vec<f32> = adapters
         .iter()
-        .map(|ad| *layer_scale.get(&ad.layer_idx).unwrap_or(&0.0))
+        .map(|ad| {
+            let bk = match ad.role {
+                TargetRole::WoUd | TargetRole::GateAttn => BlockKind::Attn,
+                TargetRole::Router => BlockKind::Router,
+                TargetRole::CtrlMlpDown | TargetRole::CtrlMlpGain | TargetRole::CtrlMlpForget => {
+                    BlockKind::CtrlMlp
+                }
+                TargetRole::Qwen4AttnOut | TargetRole::Qwen4SharedDown | TargetRole::Qwen4AttnValue => {
+                    unreachable!()
+                }
+            };
+            *layer_scale.get(&(ad.layer_idx, bk)).unwrap_or(&0.0)
+        })
         .collect();
     let (active_adapters, active_scales) = if let Some(ref prev_map) = prev_overlay_map {
         stack_with_prev_overlay(prev_map, &adapters, &raw_scales, args.max_stacked_rank)
@@ -3435,7 +4466,7 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         let mut aa = Vec::new();
         let mut as_ = Vec::new();
         for (ad, &sc) in adapters.iter().zip(raw_scales.iter()) {
-            if sc.abs() >= 1e-4 {
+            if sc.is_finite() && sc.abs() >= 1e-4 && ad.a.iter().all(|v| v.is_finite()) && ad.b.iter().all(|v| v.is_finite()) {
                 aa.push(ad.clone());
                 as_.push(sc);
             }
@@ -3445,18 +4476,26 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut meta = BTreeMap::new();
     meta.insert("format".into(), "tsuki_inkling2_bf16_lora_v1".into());
+    meta.insert("tsuki_engine".into(), "inkling-2-mini".into());
     meta.insert(
         "algorithm".into(),
         if args.coda_only {
             "tsuki_v03_gpu_coda_fixedX".into()
         } else {
-            "tsuki_v03_gpu_full48_f32lora_equalKL".into()
+            "full48l_method_b_woodbury".into()
         },
     );
     meta.insert("rank".into(), args.rank.to_string());
     meta.insert("best_tau".into(), format!("{best_tau:.4}"));
-    meta.insert("best_surr".into(), format!("{best_surr:.6}"));
-    meta.insert("canary_k3_kl".into(), format!("{best_kl:.6}"));
+    meta.insert("step_scale".into(), format!("{step_scale:.4}"));
+    meta.insert("cal_gain".into(), format!("{best_surr:.6}"));
+    meta.insert("live_gain".into(), format!("{live_audit_gain:.6}"));
+    meta.insert("can_kl_full".into(), format!("{best_kl_full:.6}"));
+    meta.insert("live_kl_full".into(), format!("{live_audit_kl_full:.6}"));
+    meta.insert("live_kl_floor".into(), format!("{live_floor_kl_full:.6}"));
+    meta.insert("live_kl_excess".into(), format!("{live_audit_kl_excess:.6}"));
+    meta.insert("live_top8_flip".into(), format!("{live_audit_flip:.5}"));
+    meta.insert("canary_k3_kl".into(), format!("{live_audit_kl_excess:.6}"));
     meta.insert("train_elapsed_s".into(), format!("{train_s:.2}"));
 
     let bytes_written = if !active_adapters.is_empty() {
@@ -3480,6 +4519,8 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         .map(|(bi, blk)| {
             serde_json::json!({
                 "block": blk.name,
+                "name": blk.name,
+                "layers": blk.layers,
                 "probe_eps": probe_eps_used[bi],
                 "probe_floor_kl": (blk_floors[bi] * 1e7).round() / 1e7,
                 "gain_t_stat": (blk_gain_t[bi] * 100.0).round() / 100.0,
@@ -3491,15 +4532,23 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect();
 
-    let summary = serde_json::json!({
-        "engine": "tsuki-v10-frozenroute-drgrpo-svd64-kltrpo-gpu",
+    let live_within_kl = live_audit_kl_excess <= live_kl_cap
+        && live_audit_kl_t1_excess <= live_kl_cap * 2.5
+        && live_audit_gain > 0.0;
+    let mut summary = serde_json::json!({
+        "engine": "inkling-2-mini",
+        "model_dir": args.model_dir.to_string_lossy(),
         "mode": if args.coda_only { "coda_only" } else { "full_48_logical_layers" },
         "out_overlay": args.out_overlay.to_string_lossy(),
+        "overlay_bytes": bytes_written,
         "overlay_size_mb": (size_mb * 100.0).round() / 100.0,
+        "n_targets": active_adapters.len(),
         "num_targets_total": adapters.len(),
         "num_targets_exported": active_adapters.len(),
         "physical_layers": phys_layers.len(),
         "logical_layers": capture_ils.len(),
+        "train_seqs": dream_seqs.len(),
+        "train_tokens": unique_dream_tokens,
         "unique_input_tokens": total_unique_tokens,
         "unique_tok_per_sec": (unique_tok_per_s * 10.0).round() / 10.0,
         "dream_trajectories": dream_seqs.len(),
@@ -3508,6 +4557,9 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         "blocks": block_summary,
         "ab_bf16_vs_f32": ab_rows,
         "routes": if frozen_routes { "upstream_pinned" } else { "live" },
+        "router_targets": want_router_full,
+        "loop_ctrl_targets": want_loop_ctrl,
+        "ridge_mult": if args.ridge_mult > 0.0 { args.ridge_mult } else { 0.25 },
         "coda_kl_cap": args.coda_kl_cap,
         "relay": args.relay,
         "relay_secs": (relay_secs * 100.0).round() / 100.0,
@@ -3515,31 +4567,114 @@ pub fn run_dream(args: &DreamArgs) -> Result<(), Box<dyn std::error::Error>> {
         "relay_skipped_pairs": relay_skipped,
         "stage2b_forward_s": (stage2b_fwd_s * 100.0).round() / 100.0,
         "guard_reroll_floor_kl": (comb_floor * 1e6).round() / 1e6,
-        "guard_floor_forgiven_kl": (floor_credit as f64 * 1e6).round() / 1e6,
+        "guard_floor_forgiven_kl": (floor_credit * 1e6).round() / 1e6,
         "audit_placebo_baked_live_kl": if audit_placebo_bake_live.is_finite() { serde_json::json!((audit_placebo_bake_live * 1e6).round() / 1e6) } else { Value::Null },
         "route_ab": route_ab_rows,
-        "audit_live_kl": if audit_kl_live.is_finite() { serde_json::json!((audit_kl_live * 1e6).round() / 1e6) } else { Value::Null },
-        "audit_live_jitter_floor_kl": if audit_kl_floor.is_finite() { serde_json::json!((audit_kl_floor * 1e6).round() / 1e6) } else { Value::Null },
-        "audit_bf16_bake": match audit_bake {
-            Some((ok, surr, kl)) => serde_json::json!({"within_kl": ok, "surr": (surr as f64 * 1e6).round() / 1e6, "frozen_kl": (kl as f64 * 1e6).round() / 1e6}),
-            None => Value::Null,
-        },
-        "best_tau": best_tau,
-        "best_surr": (best_surr as f64 * 1e6).round() / 1e6,
-        "canary_k3_kl": (best_kl as f64 * 1e6).round() / 1e6,
-        "model_vram_gib": (model_vram_gib * 100.0).round() / 100.0,
-        "peak_extra_vram_mib": (peak_extra_vram_mib * 10.0).round() / 10.0,
-        "end_extra_vram_mib": (end_extra_vram_mib * 10.0).round() / 10.0,
-        "train_elapsed_s": (train_s * 100.0).round() / 100.0,
-        "total_elapsed_s": (t_total.elapsed().as_secs_f64() * 100.0).round() / 100.0,
     });
-    if let Some(p) = args.out_overlay.parent() {
-        std::fs::write(
-            p.join("tsuki_rust_summary.json"),
-            serde_json::to_string_pretty(&summary)?,
-        )?;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("best_tau".into(), serde_json::json!(best_tau));
+        obj.insert("step_scale".into(), serde_json::json!(step_scale));
+        obj.insert("best_surr".into(), serde_json::json!(live_audit_gain.max(0.0).max(best_surr)));
+        obj.insert("cal_gain".into(), serde_json::json!(best_surr));
+        obj.insert("canary_k3_kl".into(), serde_json::json!(live_audit_kl_excess));
+        obj.insert("can_kl_full".into(), serde_json::json!(best_kl_full));
+        obj.insert("can_kl_tok1".into(), serde_json::json!(best_kl_t1));
+        obj.insert("live_audit_gain".into(), serde_json::json!(live_audit_gain));
+        obj.insert("live_audit_kl_full".into(), serde_json::json!(live_audit_kl_full));
+        obj.insert("live_audit_kl_floor".into(), serde_json::json!(live_floor_kl_full));
+        obj.insert("live_audit_kl_excess".into(), serde_json::json!(live_audit_kl_excess));
+        obj.insert("live_audit_kl_tok1".into(), serde_json::json!(live_audit_kl_t1));
+        obj.insert("live_audit_kl_tok1_floor".into(), serde_json::json!(live_floor_kl_t1));
+        obj.insert("live_audit_kl_tok1_excess".into(), serde_json::json!(live_audit_kl_t1_excess));
+        obj.insert("live_audit_flip".into(), serde_json::json!(live_audit_flip));
+        obj.insert("live_audit_flip_floor".into(), serde_json::json!(live_floor_flip));
+        obj.insert(
+            "audit_bf16_bake".into(),
+            serde_json::json!({
+                "within_kl": live_within_kl,
+                "live_kl_full": live_audit_kl_full,
+                "live_kl_floor": live_floor_kl_full,
+                "live_kl_excess": live_audit_kl_excess,
+                "live_top8_flip": live_audit_flip,
+            }),
+        );
+        obj.insert("model_vram_gib".into(), serde_json::json!((model_vram_gib * 100.0).round() / 100.0));
+        obj.insert("extra_vram_mib".into(), serde_json::json!((peak_extra_vram_mib * 10.0).round() / 10.0));
+        obj.insert("peak_extra_vram_mib".into(), serde_json::json!((peak_extra_vram_mib * 10.0).round() / 10.0));
+        obj.insert("end_extra_vram_mib".into(), serde_json::json!((end_extra_vram_mib * 10.0).round() / 10.0));
+        let total_s = (t_total.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        obj.insert("elapsed_secs".into(), serde_json::json!(total_s));
+        obj.insert("train_elapsed_s".into(), serde_json::json!((train_s * 100.0).round() / 100.0));
+        obj.insert("total_elapsed_s".into(), serde_json::json!(total_s));
     }
-    println!("\n=== tsuki v1.0 Pure-GPU Summary ===");
+    if let Some(p) = args.out_overlay.parent() {
+        let json_str = serde_json::to_string_pretty(&summary)?;
+        std::fs::write(p.join("summary.json"), &json_str)?;
+        std::fs::write(p.join("tsuki_rust_summary.json"), &json_str)?;
+    }
+    println!("\n=== tsuki Inkling-2-Mini Dream Summary ===");
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_teacher_prompt_places_hindsight_before_skill() {
+        let msgs = vec![
+            serde_json::json!({"role": "system", "content": "Base sys."}),
+            serde_json::json!({"role": "user", "content": "Deploy app"}),
+        ];
+        let ep = serde_json::json!({
+            "hindsight_note": "The first call missed the prefix; using /srv/app succeeded.",
+            "distilled_skill": {
+                "skill_rule": "Always pass absolute paths under /srv/app.",
+                "avoid": "Relative paths."
+            }
+        });
+        let out = build_clean_teacher_messages_q4(&msgs, &ep).expect("teacher messages");
+        let sys = out[0]["content"].as_str().unwrap();
+        let h_pos = sys.find("The first call missed").expect("hindsight present");
+        let s_pos = sys.find("Always pass absolute paths").expect("skill present");
+        let a_pos = sys.find("Avoid: Relative paths.").expect("avoid present");
+        assert!(h_pos < s_pos && s_pos < a_pos, "order mismatch: {sys}");
+    }
+
+    #[test]
+    fn default_inkling_canaries_finds_tracked_broad50() {
+        let p = default_inkling_canaries_path().expect("tracked broad50 canary file should exist");
+        assert!(p.exists(), "resolved canary path should exist: {}", p.display());
+    }
+
+    #[test]
+    fn canary_kl_zero_for_identical_distributions() {
+        let base_lp = vec![-0.5f32, -1.2];
+        let mut ids = vec![u32::MAX; 128];
+        let mut probs = vec![0.0f32; 128];
+        ids[0] = 10;
+        probs[0] = 0.7;
+        ids[1] = 20;
+        probs[1] = 0.25;
+        ids[64] = 30;
+        probs[64] = 0.8;
+        ids[65] = 40;
+        probs[65] = 0.15;
+        let (kf, kt, n) = compute_canary_kl(&base_lp, &base_lp, &ids, &probs, &ids, &probs);
+        assert_eq!(n, 2);
+        assert!(kf.abs() < 1e-9, "expected ~0 full KL, got {kf}");
+        assert!(kt.abs() < 1e-9, "expected ~0 tok1 KL, got {kt}");
+    }
+
+    #[test]
+    fn snap_char_to_byte_handles_utf8_boundaries() {
+        let s = "a月b🚀c";
+        assert_eq!(snap_char_to_byte(s, 0), 0);
+        assert_eq!(snap_char_to_byte(s, 1), 1);
+        assert_eq!(snap_char_to_byte(s, 2), 4); // '月' is 3 bytes
+        assert_eq!(snap_char_to_byte(s, 3), 5);
+        assert_eq!(snap_char_to_byte(s, 4), 9); // '🚀' is 4 bytes
+        assert_eq!(snap_char_to_byte(s, 99), s.len());
+    }
 }

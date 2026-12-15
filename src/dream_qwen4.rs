@@ -195,7 +195,7 @@ struct Q4Canary {
 }
 
 /// Top-64 full-distribution KL(P_base || P_new) + token-1 KL(p_base || p_new).
-fn compute_canary_kl(
+pub(crate) fn compute_canary_kl(
     base_logps: &[f32],
     new_logps: &[f32],
     base_top_ids: &[u32],
@@ -509,7 +509,7 @@ fn fit_qwen4_sequence(
     None
 }
 
-fn build_clean_teacher_messages_q4(messages: &[Value], task: &Value) -> Option<Vec<Value>> {
+pub(crate) fn build_clean_teacher_messages_q4(messages: &[Value], task: &Value) -> Option<Vec<Value>> {
     let ds = task.get("distilled_skill");
     let skill_rule = ds
         .and_then(|d| d.get("skill_rule"))
@@ -3162,12 +3162,13 @@ fn run_dream_qwen4_core(
                 let _ = b.free_device(d_q);
             }
 
-            // Ridge regularization: lambda = 0.05 * mean_diag(G)
+            // Ridge regularization: lambda = ridge_mult * mean_diag(G) (default 0.05)
             let mut diag_sum = 0.0f64;
             for i in 0..k_got {
                 diag_sum += g_mat[i * k_got + i] as f64;
             }
-            let ridge = ((diag_sum / k_got as f64) * 0.05).max(1e-4) as f32;
+            let ridge_mult = if args.ridge_mult > 0.0 { args.ridge_mult as f64 } else { 0.05 };
+            let ridge = ((diag_sum / k_got as f64) * ridge_mult).max(1e-4) as f32;
             for i in 0..k_got {
                 g_mat[i * k_got + i] += ridge;
             }
@@ -3874,7 +3875,7 @@ fn run_dream_qwen4_core(
 
 /// Evenly samples up to `max_n` entries across `indices` so Stage 3/4 calibration reflects the
 /// full night (including later episodes and replay) rather than only the newest prefix.
-fn pick_strided(indices: &[usize], max_n: usize, out: &mut Vec<usize>) {
+pub(crate) fn pick_strided(indices: &[usize], max_n: usize, out: &mut Vec<usize>) {
     let k = indices.len().min(max_n);
     if k == 0 {
         return;
@@ -3892,7 +3893,7 @@ fn pick_strided(indices: &[usize], max_n: usize, out: &mut Vec<usize>) {
 
 /// Zeroes out NNQP blocks whose normalized KL share (`u_i^2 / sum_j u_j^2`) is below `min_share`
 /// (never pruning all blocks). Returns `(block_idx, share)` for every pruned non-zero block.
-fn prune_small_kl_blocks(u: &mut [f64], min_share: f64) -> Vec<(usize, f64)> {
+pub(crate) fn prune_small_kl_blocks(u: &mut [f64], min_share: f64) -> Vec<(usize, f64)> {
     let total_sq: f64 = u.iter().map(|&x| x * x).sum();
     if total_sq <= 1e-24 {
         return Vec::new();

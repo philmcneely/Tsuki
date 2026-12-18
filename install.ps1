@@ -4,12 +4,13 @@
 
 .DESCRIPTION
     1. Detects your NVIDIA GPU architecture (`sm_XX`) and builds `tsuki.exe` (zero Python/PyTorch).
-       Tsuki builds its own copy of the SmallTide engine at the commit pinned in Cargo.toml, so your
-       SmallTide (git or zip, older or newer) is never rebuilt and its version does not matter for the build.
-    2. Initializes Tsuki's local store (`overlays/`, `skills/`, `reports/`, `data/waking_logs/`).
-    3. Wires `SMALLTIDE_OVERLAY` into your SmallTide `.env` preset(s) (with `.bak` backup) so SmallTide
+       Tsuki builds its own copy of the SmallTide engine at the commit pinned in Cargo.toml, so the version
+       of your SmallTide (git or zip, older or newer) does not matter for the build.
+    2. If your smalltide-cli is not running, rebuilds it from your SmallTide folder (a failure is only a warning).
+    3. Initializes Tsuki's local store (`overlays/`, `skills/`, `reports/`, `data/waking_logs/`).
+    4. Wires `SMALLTIDE_OVERLAY` into your SmallTide `.env` preset(s) (with `.bak` backup) so SmallTide
        automatically loads your latest promoted dream overlay with 0% serving slowdown.
-    4. Writes Tsuki's settings file `tsuki.env` (proxy address, model server, nightly dream time).
+    5. Writes Tsuki's settings file `tsuki.env` (proxy address, model server, nightly dream time).
        The waking-log proxy starts the nightly dream; no Windows scheduled task is registered.
 
 .EXAMPLE
@@ -29,8 +30,7 @@ param(
     [int]$IdleMins = 20,
     [string]$EnvFile = "",
     [switch]$SkipBuild,
-    [switch]$SkipSmallTideRebuild,  # kept for older scripts; smalltide-cli is no longer rebuilt by default
-    [switch]$RebuildSmallTide,      # opt in: also rebuild your own smalltide-cli from your SmallTide checkout
+    [switch]$SkipSmallTideRebuild,
     [switch]$NoEnvPatch,
     [switch]$NoSchedule
 )
@@ -105,8 +105,9 @@ if (-not $SkipBuild) {
     Write-Host "[2/5] Skipping build (-SkipBuild): $TsukiExe"
 }
 
-# Opt-in (-RebuildSmallTide): rebuild your own smalltide-cli if it is not running. Not needed for Tsuki.
-if (-not $SkipBuild -and $RebuildSmallTide -and -not $SkipSmallTideRebuild) {
+# Rebuild your own smalltide-cli if it is not running (-SkipSmallTideRebuild turns this off). Tsuki does
+# not need it: a failure here is only a warning.
+if (-not $SkipBuild -and -not $SkipSmallTideRebuild) {
     $runningCli = Get-Process -Name "smalltide-cli" -ErrorAction SilentlyContinue
     if ($runningCli) {
         Write-Host "      Note: smalltide-cli is currently running (PID $($runningCli.Id -join ','))." -ForegroundColor DarkYellow

@@ -200,7 +200,7 @@ chmod +x install.sh && ./install.sh
 
 What `install.ps1` / `install.sh` does automatically:
 1. Detects your NVIDIA GPU compute capability (`sm_XX`) and builds `target/release/tsuki` (`tsuki.exe` on Windows) — pure Rust, zero Python.
-2. Leaves your SmallTide build alone (pass `-RebuildSmallTide` on Windows to also rebuild your own `smalltide-cli`).
+2. Windows: rebuilds your own `smalltide-cli` if it is not running (`-SkipSmallTideRebuild` turns this off; a failure is only a warning, since Tsuki does not need it).
 3. Initializes `overlays/`, `skills/`, `reports/`, and `data/waking_logs/`.
 4. Wires `SMALLTIDE_OVERLAY=<tsuki>/overlays/current/overlay.safetensors` into your SmallTide `.env.qwen4*` preset (creating a `.bak` backup first). If no dream has run yet, SmallTide gracefully starts with base weights.
 5. Writes Tsuki's settings file `tsuki.env` (proxy address and port, model server, nightly dream at `00:00` once no request has arrived for 20 minutes). The waking-log proxy starts the nightly dream; nothing is registered with Windows Task Scheduler or `cron`.

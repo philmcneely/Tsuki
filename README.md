@@ -1,10 +1,6 @@
 # Tsuki (月)
 
 
-<p align="center">
-  <img src="docs/banner.png" alt="SmallTide × Tsuki — Serves by day. Learns by night." width="720" />
-</p>
-
 <p align="center"><strong>Serves by day. Learns by night.</strong></p>
 
 **Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+242–386 MiB` extra VRAM on top of the model ($O(1)$ in dataset token count)**, **zero Python/PyTorch**, and **0% serving slowdown**.
@@ -109,10 +105,6 @@ A dream runs in its own process and loads the model itself. `tsuki dream` and th
 To test multi-night continual learning stability and general-knowledge retention across 7 consecutive nights (`N0 → N7`), we trained on **7 strictly disjoint nightly task batches** (`398` unique tasks / `387,092` response tokens across Code, Competition Math, and Tool-schema) and evaluated every night on:
 1. **Unseen Held-Out Suite (`104` tasks)**: `40` Code (BigCodeBench + MBPP) + `40` Competition Math (MATH-500 L3–5) + `24` Tool-schema (`G=4` = `416` completions at `N0`, `N6`, `N7`; `G=2` = `208` completions at `N1–N5`).
 2. **Unrelated Non-STEM Forgetting Suite (`100` questions, `temperature=0`)**: Stratified `MMLU-Pro` 10-option questions across 8 completely unrelated subjects (`law`, `history`, `philosophy`, `psychology`, `biology`, `economics`, `business`, `health`).
-
-<p align="center">
-  <img src="docs/week7_curve.png" alt="7-Night Continual RL & Unrelated Forgetting Curve" width="840" />
-</p>
 
 | Night | Train Tokens | Overlay Size | Extra VRAM | Code (`40`) | Math (`40`) | Tool (`24`) | **Held-Out Overall (`104`)** | Δ vs `N0` (`95% CI`, perm `p`) | **Unrelated MMLU-Pro (`100`, Agree)** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

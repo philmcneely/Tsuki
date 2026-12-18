@@ -69,9 +69,7 @@ tsuki/
 ├── tasks/                         # Bundled verifiable RLVR & held-out evaluation suites (JSONL)
 ├── examples/try_1night/           # Turnkey 1-command A/B starter kit (Windows & Linux)
 └── docs/
-    ├── DESIGN.md                  # This document
-    ├── banner.png
-    └── week7_curve.png            # 7-night continual RL + MMLU-Pro forgetting curve
+    └── DESIGN.md                  # This document
 ```
 
 ---

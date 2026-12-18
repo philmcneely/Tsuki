@@ -3,7 +3,7 @@
 
 <p align="center"><strong>Serves by day. Learns by night.</strong></p>
 
-**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **`+242–386 MiB` extra VRAM on top of the model ($O(1)$ in dataset token count)**, **zero Python/PyTorch**, and **0% serving slowdown**.
+**Tsuki** is a pure-Rust + CUDA continual RL & self-distillation engine built to pair seamlessly with **[SmallTide](https://github.com/raspy135/SmallTide)**. It turns your daytime chats, tool runs, fixes, and user corrections into a compact `6–32 MB` BF16 weight overlay overnight — using **only `+242–386 MiB` of dream buffers on top of the dream's own copy of the model ($O(1)$ in dataset token count)**; the dream sizes itself to the free VRAM and, when it cannot fit next to the server, stops the server for the night, **zero Python/PyTorch**, and **0% serving slowdown**.
 
 > Benchmarked on **96 GB workstation GPUs (RTX PRO 6000)** and **128 GB unified-memory DGX Spark GB10**. Qwen4-35B-A3B full 40-layer continual RL runs **on the same GPU that serves the model**: when the GPU cannot hold the dream next to the running SmallTide server, Tsuki stops the server for the dream and starts it again afterwards. With the dream limited to 15,000 MiB of VRAM a complete dream peaked at `14.2 GiB`; limited to 9,200 MiB it peaked at `8.6 GiB` (see [Dreaming on the Same GPU as the Server](#dreaming-on-the-same-gpu-as-the-server)).
 

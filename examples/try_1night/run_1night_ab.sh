@@ -30,6 +30,9 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 TSUKI_BIN="$REPO_ROOT/target/release/tsuki"
+if [[ ! -x "$TSUKI_BIN" && -x "$REPO_ROOT/tsuki" ]]; then
+  TSUKI_BIN="$REPO_ROOT/tsuki"
+fi
 if [[ ! -x "$TSUKI_BIN" ]]; then
   echo "Error: $TSUKI_BIN not found. Run ./install.sh first." >&2
   exit 1

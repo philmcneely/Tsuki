@@ -3,14 +3,15 @@
     One-command installer & SmallTide integrator for Tsuki (Pure-Rust Continual RL & Self-Distillation).
 
 .DESCRIPTION
-    1. Detects your NVIDIA GPU architecture (`sm_XX`) and builds `tsuki.exe` (zero Python/PyTorch).
-       Tsuki builds its own copy of the SmallTide engine at the commit pinned in Cargo.toml, so the version
-       of your SmallTide (git or zip, older or newer) does not matter for the build.
-    2. If your smalltide-cli is not running, rebuilds it from your SmallTide folder (a failure is only a warning).
-    3. Initializes Tsuki's local store (`overlays/`, `skills/`, `reports/`, `data/waking_logs/`).
+    1. Locates your SmallTide folder (optional — git clone, source zip, or prebuilt zip) for its `.env` presets and models.
+    2. Builds `target\release\tsuki.exe` (zero Python/PyTorch) using the SmallTide engine commit pinned in `Cargo.toml`,
+       or uses the bundled `tsuki.exe` directly when installed from a prebuilt release zip.
+       When building from source, also rebuilds your local `smalltide-cli.exe` if it is not running and has `Cargo.toml`
+       (`-SkipSmallTideRebuild` turns this off; a failure is only a warning).
+    3. Initializes Tsuki's local store (`overlays\current\`, `skills\`, `reports\`, `tasks\`, `data\waking_logs\`).
     4. Wires `SMALLTIDE_OVERLAY` into your SmallTide `.env` preset(s) (with `.bak` backup) so SmallTide
        automatically loads your latest promoted dream overlay with 0% serving slowdown.
-    5. Writes Tsuki's settings file `tsuki.env` (proxy address, model server, nightly dream time).
+    5. Writes (or preserves on update) Tsuki's settings file `tsuki.env` (proxy address, model server, nightly dream time).
        The waking-log proxy starts the nightly dream; no Windows scheduled task is registered.
 
 .EXAMPLE
@@ -43,57 +44,95 @@ Write-Host "====================================================================
 Write-Host "  Tsuki Installer — Pure-Rust O(1)-VRAM Continual RL for SmallTide" -ForegroundColor Cyan
 Write-Host "========================================================================" -ForegroundColor Cyan
 
-# 1. Locate SmallTide directory
-if (-not $SmallTideDir) {
+# 1. Locate SmallTide directory (optional: git clone, source zip, or prebuilt binary zip)
+function Test-SmallTideDir([string]$Dir) {
+    if (-not $Dir -or -not (Test-Path $Dir -PathType Container)) { return $false }
+    if (Test-Path (Join-Path $Dir "Cargo.toml")) { return $true }
+    if (Test-Path (Join-Path $Dir "smalltide-cli.exe")) { return $true }
+    if (Test-Path (Join-Path $Dir "models")) { return $true }
+    $envs = @(Get-ChildItem -Path $Dir -Filter ".env*" -File -ErrorAction SilentlyContinue)
+    return ($envs.Count -gt 0)
+}
+
+$HasSmallTide = $false
+if ($SmallTideDir) {
+    if (Test-Path $SmallTideDir -PathType Container) {
+        $SmallTideDir = (Resolve-Path $SmallTideDir).Path
+        $HasSmallTide = $true
+    } else {
+        Write-Host "[1/5] Warning: -SmallTideDir not found at $SmallTideDir; continuing without SmallTide .env wiring." -ForegroundColor DarkYellow
+    }
+} else {
     $candidates = @(
         (Join-Path (Split-Path -Parent $TsukiRoot) "smalltide"),
-        (Join-Path $HOME "git\smalltide"),
-        (Join-Path $TsukiRoot "..\smalltide")
+        (Join-Path $HOME "git\smalltide")
     )
     foreach ($c in $candidates) {
-        if (Test-Path (Join-Path $c "Cargo.toml")) {
+        if (Test-SmallTideDir $c) {
             $SmallTideDir = (Resolve-Path $c).Path
+            $HasSmallTide = $true
             break
         }
     }
 }
-if (-not $SmallTideDir -or -not (Test-Path (Join-Path $SmallTideDir "Cargo.toml"))) {
-    Write-Host "[ERROR] Could not locate SmallTide repository. Pass -SmallTideDir <PATH>." -ForegroundColor Red
-    exit 1
+
+$HasSmallTideSource = $HasSmallTide -and (Test-Path (Join-Path $SmallTideDir "Cargo.toml"))
+if ($HasSmallTide) {
+    Write-Host "[1/5] SmallTide dir  : $SmallTideDir"
+} else {
+    Write-Host "[1/5] SmallTide dir  : not found (continuing; pass -SmallTideDir <PATH> to wire .env presets)" -ForegroundColor DarkYellow
 }
-Write-Host "[1/5] SmallTide repo : $SmallTideDir"
 
 # Auto-detect model directory
-if (-not $ModelDir) {
+$ModelDirResolved = $false
+if ($ModelDir) {
+    $ModelDirResolved = $true
+} elseif ($HasSmallTide) {
     $q4 = Join-Path $SmallTideDir "models\Qwen4-35B-A3B-NVFP4"
     $ink = Join-Path $SmallTideDir "models\Inkling-2-Mini-Unbound-noloop-v2-cand"
     if (Test-Path $q4) {
         $ModelDir = $q4
+        $ModelDirResolved = $true
         if (-not $PSBoundParameters.ContainsKey("ModelName")) { $ModelName = "qwen4-35b-a3b" }
     } elseif (Test-Path $ink) {
         $ModelDir = $ink
+        $ModelDirResolved = $true
         if (-not $PSBoundParameters.ContainsKey("ModelName")) { $ModelName = "inkling-2-mini" }
     } else {
         $ModelDir = $q4
     }
+} else {
+    $ModelDir = Join-Path (Split-Path -Parent $TsukiRoot) "smalltide\models\Qwen4-35B-A3B-NVFP4"
 }
 Write-Host "      Target model   : $ModelName ($ModelDir)"
 
-# Detect CUDA SM architecture from nvidia-smi
-if (-not $env:SMALLTIDE_CUDA_ARCH) {
-    try {
-        $cc = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim()
-        if ($cc -match '^(\d+)\.(\d+)$') {
-            $env:SMALLTIDE_CUDA_ARCH = "sm_$($Matches[1])$($Matches[2])"
-        }
-    } catch {}
-}
-if (-not $env:SMALLTIDE_CUDA_ARCH) { $env:SMALLTIDE_CUDA_ARCH = "sm_89" }
-Write-Host "      CUDA arch      : $env:SMALLTIDE_CUDA_ARCH"
+# 2. Build Tsuki (Pure Rust + CUDA) or use bundled prebuilt binary from a release zip
+$HasCargoManifest = Test-Path (Join-Path $TsukiRoot "Cargo.toml")
+$BundledExe = Join-Path $TsukiRoot "tsuki.exe"
+$BuiltExe = Join-Path $TsukiRoot "target\release\tsuki.exe"
+$IsPrebuiltZip = (-not $HasCargoManifest) -and (Test-Path $BundledExe)
 
-# 2. Build Tsuki (Pure Rust + CUDA)
-$TsukiExe = Join-Path $TsukiRoot "target\release\tsuki.exe"
-if (-not $SkipBuild) {
+if ($IsPrebuiltZip) {
+    $TsukiExe = $BundledExe
+    Write-Host "[2/5] Using prebuilt tsuki.exe (release zip): $TsukiExe" -ForegroundColor Green
+} elseif (-not $SkipBuild) {
+    if (-not $HasCargoManifest) {
+        Write-Host "[ERROR] Neither Cargo.toml nor prebuilt tsuki.exe found in $TsukiRoot." -ForegroundColor Red
+        exit 1
+    }
+    # Detect CUDA SM architecture from nvidia-smi
+    if (-not $env:SMALLTIDE_CUDA_ARCH) {
+        try {
+            $cc = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim()
+            if ($cc -match '^(\d+)\.(\d+)$') {
+                $env:SMALLTIDE_CUDA_ARCH = "sm_$($Matches[1])$($Matches[2])"
+            }
+        } catch {}
+    }
+    if (-not $env:SMALLTIDE_CUDA_ARCH) { $env:SMALLTIDE_CUDA_ARCH = "sm_89" }
+    Write-Host "      CUDA arch      : $env:SMALLTIDE_CUDA_ARCH"
+
+    $TsukiExe = $BuiltExe
     Write-Host "[2/5] Building tsuki.exe (release; the first build fetches the pinned SmallTide engine source)..." -ForegroundColor Yellow
     & cargo build --release --manifest-path (Join-Path $TsukiRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) {
@@ -102,22 +141,23 @@ if (-not $SkipBuild) {
     }
     Write-Host "      Built -> $TsukiExe" -ForegroundColor Green
 } else {
+    $TsukiExe = if (Test-Path $BuiltExe) { $BuiltExe } elseif (Test-Path $BundledExe) { $BundledExe } else { $BuiltExe }
     Write-Host "[2/5] Skipping build (-SkipBuild): $TsukiExe"
 }
 
-# Rebuild your own smalltide-cli if it is not running (-SkipSmallTideRebuild turns this off). Tsuki does
-# not need it: a failure here is only a warning.
-if (-not $SkipBuild -and -not $SkipSmallTideRebuild) {
+# Rebuild your own smalltide-cli if building from source, SmallTide has Cargo.toml, and it is not running
+# (-SkipSmallTideRebuild turns this off). Tsuki does not need this: a failure here is only a warning.
+if (-not $IsPrebuiltZip -and -not $SkipBuild -and -not $SkipSmallTideRebuild -and $HasSmallTideSource) {
     $runningCli = Get-Process -Name "smalltide-cli" -ErrorAction SilentlyContinue
     if ($runningCli) {
         Write-Host "      Note: smalltide-cli is currently running (PID $($runningCli.Id -join ','))." -ForegroundColor DarkYellow
-        Write-Host "      Skipping live rebuild of smalltide-cli.exe; rebuild it once after stopping your server:" -ForegroundColor DarkYellow
+        Write-Host "      Skipping live rebuild of smalltide-cli.exe; rebuild it once after stopping your server if needed:" -ForegroundColor DarkYellow
         Write-Host "        cargo build --release --manifest-path `"$SmallTideDir\Cargo.toml`" -p smalltide-cli" -ForegroundColor DarkYellow
     } else {
-        Write-Host "      Updating smalltide-cli.exe with SMALLTIDE_OVERLAY & --overlay support..." -ForegroundColor Yellow
+        Write-Host "      Rebuilding your local smalltide-cli.exe from $SmallTideDir..." -ForegroundColor Yellow
         & cargo build --release --manifest-path (Join-Path $SmallTideDir "Cargo.toml") -p smalltide-cli
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "      Warning: smalltide-cli rebuild failed (you can rebuild it manually later)." -ForegroundColor DarkYellow
+            Write-Host "      Warning: smalltide-cli rebuild failed (Tsuki does not need it; you can rebuild SmallTide manually later)." -ForegroundColor DarkYellow
         }
     }
 }
@@ -130,14 +170,24 @@ foreach ($d in @("overlays\current", "skills", "reports", "tasks", "data\waking_
 $ActiveOverlayPath = Join-Path $TsukiRoot "overlays\current\overlay.safetensors"
 
 # 4. Wire SMALLTIDE_OVERLAY into SmallTide .env preset(s)
-if (-not $NoEnvPatch) {
+if ($NoEnvPatch) {
+    Write-Host "[4/5] Skipping SmallTide .env wiring (-NoEnvPatch)."
+} elseif (-not $HasSmallTide) {
+    Write-Host "[4/5] Skipping SmallTide .env wiring (SmallTide folder not found)." -ForegroundColor DarkYellow
+    Write-Host "      Add this line to your SmallTide .env manually:"
+    Write-Host "        SMALLTIDE_OVERLAY=$ActiveOverlayPath"
+} else {
     Write-Host "[4/5] Wiring SMALLTIDE_OVERLAY into SmallTide .env config..."
     $targetEnvs = @()
     if ($EnvFile) {
         $resolved = if (Test-Path $EnvFile) { (Resolve-Path $EnvFile).Path } else { Join-Path $SmallTideDir $EnvFile }
         if (Test-Path $resolved) { $targetEnvs += $resolved }
     } else {
-        $targetEnvs = Get-ChildItem -Path $SmallTideDir -Filter ".env.qwen4*" -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+        $targetEnvs = @(
+            Get-ChildItem -Path $SmallTideDir -Filter ".env.qwen4*" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike "*.bak" -and $_.Name -notlike "*.example" } |
+            ForEach-Object { $_.FullName }
+        )
         if ($targetEnvs.Count -eq 0 -and (Test-Path (Join-Path $SmallTideDir ".env"))) {
             $targetEnvs += (Join-Path $SmallTideDir ".env")
         }
@@ -159,8 +209,6 @@ if (-not $NoEnvPatch) {
             }
         }
     }
-} else {
-    Write-Host "[4/5] Skipping SmallTide .env wiring (-NoEnvPatch)."
 }
 
 # 5. Tsuki's own settings file (tsuki.env). The waking-log proxy reads it and starts the nightly dream.
@@ -184,7 +232,9 @@ if (-not (Test-Path $TsukiEnv)) {
     Set-TsukiEnvLine $TsukiEnv "TSUKI_DREAM_AT" $DreamAt
     Set-TsukiEnvLine $TsukiEnv "TSUKI_IDLE_MINS" "$IdleMins"
     Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL" $ModelName
-    Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL_DIR" $ModelDir
+    if ($ModelDirResolved) {
+        Set-TsukiEnvLine $TsukiEnv "TSUKI_MODEL_DIR" $ModelDir
+    }
 } else {
     # Keep the user's file; change only what was asked for on this command line.
     Write-Host "[5/5] Keeping existing Tsuki settings: tsuki.env"

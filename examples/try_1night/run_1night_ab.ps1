@@ -13,6 +13,10 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $TsukiBin = Join-Path $RepoRoot "target\release\tsuki.exe"
 if (-not (Test-Path $TsukiBin)) {
+    $BundledBin = Join-Path $RepoRoot "tsuki.exe"
+    if (Test-Path $BundledBin) { $TsukiBin = $BundledBin }
+}
+if (-not (Test-Path $TsukiBin)) {
     throw "tsuki.exe not found at $TsukiBin. Run .\install.ps1 first."
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "tsuki"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Pure-Rust O(1)-VRAM continual RL & self-distillation dreaming engine for SmallTide (Qwen4-35B-A3B & Inkling-2-Mini)"

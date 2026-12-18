@@ -173,14 +173,14 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "smalltide-backend-cpu"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "smalltide-core",
 ]
 
 [[package]]
 name = "smalltide-backend-cuda"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libloading",
  "smalltide-core",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-backend-hip"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "libloading",
  "smalltide-core",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "png",
  "serde",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-io"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -232,7 +232,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-model-glm5"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-model-inkling2"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "smalltide-core",
  "smalltide-io",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-model-qwen4"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "smalltide-tide"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "tsuki"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -332,9 +332,9 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

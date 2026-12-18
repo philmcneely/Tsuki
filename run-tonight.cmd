@@ -3,8 +3,9 @@ setlocal
 cd /d "%~dp0"
 
 set "TSUKI_EXE=%~dp0target\release\tsuki.exe"
+if not exist "%TSUKI_EXE%" set "TSUKI_EXE=%~dp0tsuki.exe"
 if not exist "%TSUKI_EXE%" (
-    echo [tsuki] ERROR: tsuki.exe not found at %TSUKI_EXE%
+    echo [tsuki] ERROR: tsuki.exe not found at %~dp0target\release\tsuki.exe or %~dp0tsuki.exe
     echo [tsuki] Run .\install.ps1 first to build Tsuki.
     exit /b 1
 )

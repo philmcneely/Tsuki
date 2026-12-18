@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tsuki"
-version = "0.1.0"
+version = "0.1.1"
 description = "Tsuki (月) — Waking-log OpenAI proxy & legacy Python helpers for Tsuki + SmallTide continual RL"
 readme = "README.md"
 license = { text = "MIT" }

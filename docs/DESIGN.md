@@ -45,7 +45,7 @@ flowchart LR
 
 ```text
 tsuki/
-├── Cargo.toml                     # Pure-Rust workspace linking ../smalltide crates
+├── Cargo.toml                     # Pure-Rust package pinning SmallTide engine crates at a tested commit
 ├── install.ps1 / install.sh       # Auto-detects sm_XX, builds release binary, wires .env & schedule
 ├── run-tonight.cmd / .sh          # One-command full overnight sleep cycle
 ├── tsuki-proxy.cmd / .sh          # Lightweight daytime waking-log proxy (:8000 -> :8001)

@@ -231,7 +231,14 @@ def parse_dream_at(value: str) -> tuple[int, int] | None:
 
 
 def tsuki_exe() -> Path:
-    return REPO_ROOT / "target" / "release" / ("tsuki.exe" if os.name == "nt" else "tsuki")
+    name = "tsuki.exe" if os.name == "nt" else "tsuki"
+    built = REPO_ROOT / "target" / "release" / name
+    if built.is_file():
+        return built
+    bundled = REPO_ROOT / name
+    if bundled.is_file():
+        return bundled
+    return built
 
 
 class NightDreamer:

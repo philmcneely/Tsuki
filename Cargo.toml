@@ -6,13 +6,17 @@ license = "MIT"
 description = "Pure-Rust O(1)-VRAM continual RL & self-distillation dreaming engine for SmallTide (Qwen4-35B-A3B & Inkling-2-Mini)"
 
 [dependencies]
-smalltide-core = { path = "../smalltide/crates/smalltide-core" }
-smalltide-io = { path = "../smalltide/crates/smalltide-io" }
-smalltide-tide = { path = "../smalltide/crates/smalltide-tide" }
-smalltide-model-inkling2 = { path = "../smalltide/crates/smalltide-model-inkling2" }
-smalltide-model-qwen4 = { path = "../smalltide/crates/smalltide-model-qwen4" }
-smalltide-backend-cuda = { path = "../smalltide/crates/smalltide-backend-cuda" }
+# SmallTide is pinned to the engine version Tsuki was built and tested with, so Tsuki builds the same
+# whatever SmallTide copy (git, zip, older or newer) sits next to it. To build against a local SmallTide
+# checkout while developing, add a `[patch."https://github.com/raspy135/SmallTide.git"]` table with
+# `path` entries to a `.cargo/config.toml` outside this repository (for example in its parent folder).
+smalltide-core = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
+smalltide-io = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
+smalltide-tide = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
+smalltide-model-inkling2 = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
+smalltide-model-qwen4 = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
+smalltide-backend-cuda = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
 # `tsuki serve` hosts the SmallTide Qwen4 server in-process so a dream can run on the live engine.
-smalltide-cli = { path = "../smalltide/crates/smalltide-cli" }
+smalltide-cli = { git = "https://github.com/raspy135/SmallTide.git", rev = "6aca81a3abe2740b711bf979b2097afb8291fc5f" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

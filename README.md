@@ -175,9 +175,9 @@ See **[examples/try_1night/README.md](examples/try_1night/README.md)** for stand
 
 ## Quick Install for SmallTide Users (Windows & Linux / DGX Spark)
 
-### Prerequisite — Clone Side-by-Side
+### Prerequisite — SmallTide Next to Tsuki
 
-Tsuki links directly against SmallTide's native Rust/CUDA engine crates (`../smalltide`):
+Tsuki builds its own copy of SmallTide's Rust/CUDA engine, fetched at the commit pinned in `Cargo.toml`, so it does not matter which SmallTide version you run or whether you installed it with `git` or from a zip. Your SmallTide folder (`../smalltide`) is only used for its `.env` presets and models. An older SmallTide server still loads Tsuki's overlays; at most a newer convenience such as hot reload of some targets may be missing.
 
 ```bash
 git clone https://github.com/raspy135/SmallTide.git smalltide
@@ -200,7 +200,7 @@ chmod +x install.sh && ./install.sh
 
 What `install.ps1` / `install.sh` does automatically:
 1. Detects your NVIDIA GPU compute capability (`sm_XX`) and builds `target/release/tsuki` (`tsuki.exe` on Windows) — pure Rust, zero Python.
-2. Updates `smalltide-cli` (Windows, if not running) with `SMALLTIDE_OVERLAY` & `--overlay` support.
+2. Leaves your SmallTide build alone (pass `-RebuildSmallTide` on Windows to also rebuild your own `smalltide-cli`).
 3. Initializes `overlays/`, `skills/`, `reports/`, and `data/waking_logs/`.
 4. Wires `SMALLTIDE_OVERLAY=<tsuki>/overlays/current/overlay.safetensors` into your SmallTide `.env.qwen4*` preset (creating a `.bak` backup first). If no dream has run yet, SmallTide gracefully starts with base weights.
 5. Writes Tsuki's settings file `tsuki.env` (proxy address and port, model server, nightly dream at `00:00` once no request has arrived for 20 minutes). The waking-log proxy starts the nightly dream; nothing is registered with Windows Task Scheduler or `cron`.

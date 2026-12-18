@@ -4,6 +4,8 @@
 
 .DESCRIPTION
     1. Detects your NVIDIA GPU architecture (`sm_XX`) and builds `tsuki.exe` (zero Python/PyTorch).
+       Tsuki builds its own copy of the SmallTide engine at the commit pinned in Cargo.toml, so your
+       SmallTide (git or zip, older or newer) is never rebuilt and its version does not matter for the build.
     2. Initializes Tsuki's local store (`overlays/`, `skills/`, `reports/`, `data/waking_logs/`).
     3. Wires `SMALLTIDE_OVERLAY` into your SmallTide `.env` preset(s) (with `.bak` backup) so SmallTide
        automatically loads your latest promoted dream overlay with 0% serving slowdown.
@@ -27,7 +29,8 @@ param(
     [int]$IdleMins = 20,
     [string]$EnvFile = "",
     [switch]$SkipBuild,
-    [switch]$SkipSmallTideRebuild,
+    [switch]$SkipSmallTideRebuild,  # kept for older scripts; smalltide-cli is no longer rebuilt by default
+    [switch]$RebuildSmallTide,      # opt in: also rebuild your own smalltide-cli from your SmallTide checkout
     [switch]$NoEnvPatch,
     [switch]$NoSchedule
 )
@@ -91,7 +94,7 @@ Write-Host "      CUDA arch      : $env:SMALLTIDE_CUDA_ARCH"
 # 2. Build Tsuki (Pure Rust + CUDA)
 $TsukiExe = Join-Path $TsukiRoot "target\release\tsuki.exe"
 if (-not $SkipBuild) {
-    Write-Host "[2/5] Building tsuki.exe (release)..." -ForegroundColor Yellow
+    Write-Host "[2/5] Building tsuki.exe (release; the first build fetches the pinned SmallTide engine source)..." -ForegroundColor Yellow
     & cargo build --release --manifest-path (Join-Path $TsukiRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[ERROR] cargo build failed." -ForegroundColor Red
@@ -102,8 +105,8 @@ if (-not $SkipBuild) {
     Write-Host "[2/5] Skipping build (-SkipBuild): $TsukiExe"
 }
 
-# Optionally rebuild smalltide-cli if not currently running (so SMALLTIDE_OVERLAY support is up to date)
-if (-not $SkipBuild -and -not $SkipSmallTideRebuild) {
+# Opt-in (-RebuildSmallTide): rebuild your own smalltide-cli if it is not running. Not needed for Tsuki.
+if (-not $SkipBuild -and $RebuildSmallTide -and -not $SkipSmallTideRebuild) {
     $runningCli = Get-Process -Name "smalltide-cli" -ErrorAction SilentlyContinue
     if ($runningCli) {
         Write-Host "      Note: smalltide-cli is currently running (PID $($runningCli.Id -join ','))." -ForegroundColor DarkYellow

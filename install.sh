@@ -32,9 +32,9 @@ echo "  Tsuki dir     : $SCRIPT_DIR"
 echo "  SmallTide dir : $SMALLTIDE_DIR"
 
 if [[ ! -d "$SMALLTIDE_DIR/crates/smalltide-core" ]]; then
-  echo "ERROR: SmallTide checkout not found at $SMALLTIDE_DIR" >&2
-  echo "Clone SmallTide side-by-side: git clone https://github.com/raspy135/SmallTide.git ../smalltide" >&2
-  exit 1
+  echo "WARNING: SmallTide not found at $SMALLTIDE_DIR; Tsuki still builds, but no .env preset is patched." >&2
+  echo "Pass --smalltide-dir DIR (a git clone or an unpacked zip) to wire SMALLTIDE_OVERLAY in." >&2
+  NO_ENV_PATCH=1
 fi
 
 # Detect CUDA compute capability (e.g. 12.1 -> sm_121 on DGX Spark, 12.0 -> sm_120 on Blackwell)
@@ -49,7 +49,9 @@ fi
 # Ensure directories exist
 mkdir -p "$SCRIPT_DIR/overlays" "$SCRIPT_DIR/skills" "$SCRIPT_DIR/reports" "$SCRIPT_DIR/data/waking_logs"
 
-echo "[1/3] Building pure-Rust tsuki (release)..."
+# Tsuki builds its own copy of the SmallTide engine at the commit pinned in Cargo.toml; your SmallTide
+# checkout (git or zip, any version) is only used for its .env presets below.
+echo "[1/3] Building pure-Rust tsuki (release; the first build fetches the pinned SmallTide engine source)..."
 (cd "$SCRIPT_DIR" && cargo build --release)
 
 # Patch SmallTide .env.qwen4* presets with SMALLTIDE_OVERLAY

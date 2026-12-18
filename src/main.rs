@@ -456,6 +456,8 @@ fn default_dream_args() -> DreamArgs {
         out_overlay: PathBuf::from("overlays/tsuki_rust_full48_night1/overlay.safetensors"),
         init_overlay: None,
         canary_ref_base: false,
+        max_base_can_kl: 0.0,
+        protect_soft: 0.0,
         max_live_can_kl: 0.0,
         step_scale: 0.8,
         rank: 16,
@@ -488,6 +490,15 @@ fn default_dream_args() -> DreamArgs {
         loop_ctrl_targets: false,
         ridge_mult: 0.0,
         attn_value_targets: false,
+        attn_gate_targets: false,
+        attn_query_targets: false,
+        style_share: 1.0,
+        fork_focus: 0,
+        twin_weight: 1.0,
+        focus_basis: false,
+        peek: None,
+        teacher_contrast: true,
+        talk_check: 24,
         value_check: 0,
         expert_vram_mb: 0,
         expert_ram_mb: 0,
@@ -529,6 +540,8 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --rank <N>              LoRA/Woodbury rank per night (default: 16)\n  \
                        --max-stacked-rank <N>  Cumulative rank cap across nights via SVD (default: 128 = <=64MB, 0=uncapped)\n  \
                        --r0 <N>                Canary Null-Space rank (default: 64)\n  \
+                       --protect-soft <F>      (With --init-overlay) make changes along the earlier overlay's input\n  \
+                                               directions cost F x more, by strength; nothing is fenced off (default: 0 = off)\n  \
                        --max-can-kl <F>        Hard Canary k3-KL ceiling (default: 0.0007)\n  \
                        --canary-ref-base       (With --init-overlay) canary references from the base weights, so\n  \
                                                the KL ceiling bounds the total drift from the base\n  \
@@ -602,6 +615,8 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--out-overlay" | "--out" => args.out_overlay = PathBuf::from(next_arg(raw, &mut i, k)),
             "--init-overlay" => args.init_overlay = Some(PathBuf::from(next_arg(raw, &mut i, k))),
             "--canary-ref-base" => args.canary_ref_base = true,
+            "--protect-soft" => args.protect_soft = next_arg(raw, &mut i, k).parse()?,
+            "--max-base-can-kl" => args.max_base_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--max-live-can-kl" => args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--step-scale" => {
                 args.step_scale = next_arg(raw, &mut i, k).parse()?;
@@ -636,6 +651,15 @@ fn cmd_dream(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--rsi-targets" => rsi_override = Some(true),
             "--no-rsi-targets" => rsi_override = Some(false),
             "--attn-value-targets" => args.attn_value_targets = true,
+            "--attn-gate-targets" => args.attn_gate_targets = true,
+            "--attn-query-targets" => args.attn_query_targets = true,
+            "--style-share" => args.style_share = next_arg(raw, &mut i, k).parse()?,
+            "--peek" => args.peek = Some(PathBuf::from(next_arg(raw, &mut i, k))),
+            "--twin-weight" => args.twin_weight = next_arg(raw, &mut i, k).parse()?,
+            "--focus-basis" => args.focus_basis = true,
+            "--fork-focus" => args.fork_focus = next_arg(raw, &mut i, k).parse()?,
+            "--no-teacher-contrast" => args.teacher_contrast = false,
+            "--talk-check" => args.talk_check = next_arg(raw, &mut i, k).parse()?,
             "--value-check" => args.value_check = next_arg(raw, &mut i, k).parse()?,
             "--expert-vram-mb" => args.expert_vram_mb = next_arg(raw, &mut i, k).parse()?,
             "--expert-ram-mb" => args.expert_ram_mb = next_arg(raw, &mut i, k).parse()?,
@@ -806,9 +830,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                        --model-dir <DIR>       Model checkpoint dir (default: Qwen4-35B-A3B-NVFP4; auto-detects Inkling/Qwen4)\n  \
                        --log-dir <DIR>         Waking logs dir (default: data/waking_logs)\n  \
                        --max-dreams <N>        Max distilled waking episodes (default: 96)\n  \
-                       --max-can-kl <F>        Hard Canary KL budget (default: 0.0015)\n  \
+                       --max-can-kl <F>        Hard Canary KL budget (default: 0.0010; 0.0015 with Inkling --no-rsi-targets)\n  \
                        --base-eval <JSON>      Canary reference JSON (default: broad50 canaries if present)\n  \
-                       --step-scale <F>        Take this fraction of the best step found (default: 0.8; 1 = no brake)\n  \
+                       --step-scale <F>        Take this fraction of the best step found (default: 0.45; 0.8 with Inkling --no-rsi-targets; 1 = no brake)\n  \
+                       --ridge-mult <F>        Damping of one-conversation quirks (default: 0.75; 0 = engine default)\n  \
                        --canary-ref-base       (With active overlay) canary references from the base weights\n  \
                        --max-live-can-kl <F>   Reject a step whose live-route canary KL excess exceeds F (default: 0 = off)\n  \
                        --seed-tasks <JSONL>    Seed RLVR tasks JSONL (repeatable)\n  \
@@ -859,6 +884,8 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 ridge_mult_explicit = true;
             }
             "--canary-ref-base" => dream_args.canary_ref_base = true,
+            "--protect-soft" => dream_args.protect_soft = next_arg(raw, &mut i, k).parse()?,
+            "--max-base-can-kl" => dream_args.max_base_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--max-live-can-kl" => dream_args.max_live_can_kl = next_arg(raw, &mut i, k).parse()?,
             "--max-stacked-rank" => dream_args.max_stacked_rank = next_arg(raw, &mut i, k).parse()?,
             "--router-targets" => dream_args.router_targets = true,
@@ -902,8 +929,11 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(v) => v,
         None => !is_qwen4 && !dream_args.coda_only && !dream_args.dense_fp8 && dream_args.relay != "off",
     };
+    // Gentle nights (many conversations, each learned a little): always on Qwen4, and on
+    // Inkling-2-Mini with its default targets. `tsuki dream` keeps its own, stronger Qwen4 defaults.
+    let gentle = rsi_mode || is_qwen4;
     if !max_can_kl_explicit {
-        dream_args.max_can_kl = if rsi_mode { 0.0010 } else { 0.0015 };
+        dream_args.max_can_kl = if gentle { 0.0010 } else { 0.0015 };
     }
     if rsi_mode {
         if is_qwen4 {
@@ -915,6 +945,8 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         if dream_args.max_block_share >= 0.999 {
             dream_args.max_block_share = 0.45;
         }
+    }
+    if gentle {
         if !step_scale_explicit {
             dream_args.step_scale = 0.45;
         }
@@ -922,6 +954,10 @@ fn cmd_sleep(raw: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             dream_args.ridge_mult = 0.75;
         }
     }
+    println!(
+        "[tsuki-sleep] Strength: step-scale {} | ridge-mult {} | max-can-kl {}",
+        dream_args.step_scale, dream_args.ridge_mult, dream_args.max_can_kl
+    );
     dream_args.relay_chunk = if is_qwen4 { 64 } else { 0 };
     if !out_overlay_explicit {
         dream_args.out_overlay = PathBuf::from(if is_qwen4 {

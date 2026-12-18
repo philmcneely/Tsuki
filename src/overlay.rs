@@ -36,6 +36,11 @@ pub enum TargetRole {
     Qwen4SharedDown,
     /// Experimental (`--attn-value-targets`): `self_attn.v_proj` of a Qwen4 QSA layer.
     Qwen4AttnValue,
+    /// Experimental (`--attn-gate-targets` / `--attn-query-targets`): `linear_attn.in_proj_z` of a GDN layer,
+    /// `self_attn.q_proj` (query + gate halves) of a QSA layer.
+    Qwen4AttnPre,
+    /// Inkling-2-Mini `attn.wq_du` (raw query projection).
+    QueryUd,
 }
 
 /// Applies `base_bf16 + scale * (B @ A)` returning a fresh BF16 byte buffer `[out_f * in_f * 2]`.

@@ -486,3 +486,121 @@ pub fn spd_inverse(a: &[f32], n: usize, threads: usize) -> Vec<f32> {
     });
     inv
 }
+
+/// Top input directions of a low-rank delta `ΔW = B·A` (`a` is `[rk, in_f]`, `b` is `[out_f, rk]`,
+/// both row-major): its leading right singular vectors, as `[in_f, k]` row-major with orthonormal
+/// columns, the share of `‖ΔW‖²` they carry, and each column's `σ²`. At most `n_keep` columns.
+pub fn lowrank_top_inputs(
+    a: &[f32],
+    b: &[f32],
+    rk: usize,
+    in_f: usize,
+    out_f: usize,
+    n_keep: usize,
+) -> (Vec<f32>, usize, f64, Vec<f64>) {
+    if rk == 0 || n_keep == 0 {
+        return (Vec::new(), 0, 0.0, Vec::new());
+    }
+    let mut at = vec![0.0f32; in_f * rk];
+    for k in 0..rk {
+        for i in 0..in_f {
+            at[i * rk + k] = a[k * in_f + i];
+        }
+    }
+    let (qa, ka) = qr_reduced(&at, in_f, rk); // [in_f, ka]
+    if ka == 0 {
+        return (Vec::new(), 0, 0.0, Vec::new());
+    }
+    // C = B · (A · Qa)  -> [out_f, ka]; ΔW = C · Qaᵀ
+    let aq = matmul_rm(a, &qa, rk, in_f, ka);
+    let c = matmul_rm(b, &aq, out_f, rk, ka);
+    let mut g = vec![0.0f64; ka * ka];
+    for r in 0..out_f {
+        let row = &c[r * ka..(r + 1) * ka];
+        for i in 0..ka {
+            let ci = row[i] as f64;
+            for j in i..ka {
+                g[i * ka + j] += ci * row[j] as f64;
+            }
+        }
+    }
+    for i in 0..ka {
+        for j in 0..i {
+            g[i * ka + j] = g[j * ka + i];
+        }
+    }
+    let (vals, vecs) = jacobi_eigh(&mut g, ka);
+    let total: f64 = vals.iter().map(|v| v.max(0.0)).sum();
+    let mut order: Vec<usize> = (0..ka).collect();
+    order.sort_by(|&x, &y| vals[y].total_cmp(&vals[x]));
+    let vmax = vals[order[0]].max(0.0);
+    let keep: Vec<usize> = order.into_iter().take(n_keep).filter(|&j| vals[j] > vmax * 1e-10).collect();
+    let k = keep.len();
+    let kept: f64 = keep.iter().map(|&j| vals[j].max(0.0)).sum();
+    let mut out = vec![0.0f32; in_f * k];
+    for i in 0..in_f {
+        for (c_i, &j) in keep.iter().enumerate() {
+            let mut s = 0.0f64;
+            for m in 0..ka {
+                s += qa[i * ka + m] as f64 * vecs[m * ka + j];
+            }
+            out[i * k + c_i] = s as f32;
+        }
+    }
+    let sig2: Vec<f64> = keep.iter().map(|&j| vals[j].max(0.0)).collect();
+    (out, k, if total > 0.0 { kept / total } else { 0.0 }, sig2)
+}
+
+/// Cyclic Jacobi eigen-decomposition of a symmetric `[n, n]` row-major matrix (destroyed).
+/// Returns eigenvalues and eigenvectors (`vecs[:, j]` row-major, column `j` belongs to value `j`).
+pub fn jacobi_eigh(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    for _sweep in 0..60 {
+        let mut off = 0.0f64;
+        let mut diag = 0.0f64;
+        for i in 0..n {
+            diag += a[i * n + i] * a[i * n + i];
+            for j in i + 1..n {
+                off += a[i * n + j] * a[i * n + j];
+            }
+        }
+        if off <= 1e-24 * diag.max(1e-300) {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q];
+                if apq.abs() < 1e-300 {
+                    continue;
+                }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let t = if theta == 0.0 { 1.0 } else { t };
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    let akp = a[k * n + p];
+                    let akq = a[k * n + q];
+                    a[k * n + p] = c * akp - s * akq;
+                    a[k * n + q] = s * akp + c * akq;
+                }
+                for k in 0..n {
+                    let apk = a[p * n + k];
+                    let aqk = a[q * n + k];
+                    a[p * n + k] = c * apk - s * aqk;
+                    a[q * n + k] = s * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    ((0..n).map(|i| a[i * n + i]).collect(), v)
+}

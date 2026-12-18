@@ -13,6 +13,8 @@
 
 > **Memory correction (December 2026).** Earlier versions of this README said a dream costs only `+242–274 MiB` next to a running SmallTide server. That figure was the dream's own buffers. `tsuki dream` also loads **its own copy of the model** (up to `21.6 GiB` with every expert in VRAM), so it did not fit next to a server on small GPUs. This is fixed: the dream now sizes itself to the VRAM it has (FP8 dense weights, experts beyond VRAM streamed from system RAM), and when the GPU cannot hold it next to the server, it stops the SmallTide server, dreams, and starts the server again. A buffer-size bug that could overwrite `64 KiB` of neighbouring VRAM during a dream was fixed at the same time.
 
+> **Model support.** **Qwen4-35B-A3B** is the supported model. **Inkling-2-Mini is unofficial and experimental**: `tsuki dream` runs on it (including `--peek` and `--fork-focus`), but in our December 2026 word-probability tests it learned far less per unit of canary drift than Qwen4-35B-A3B, and its defaults are not tuned. Use it to experiment, not for nightly use.
+
 ---
 
 ## Supported Hardware
@@ -343,7 +345,7 @@ Provide a JSONL file where each line is a scored completion grouped by `task_id`
 
 Optional fields per row: `"tools"` (OpenAI tool schemas), `"reasoning_content"` (thinking trace), `"tool_calls"` (OpenAI tool call array), `"finish_reason"` (rows with `"finish_reason": "length"` are automatically filtered out), and optional process/step-level credit assignment (`"step_advantages": [{"text": "...", "advantage": 1.0}]`, `"span_advantages": [{"start_char": 0, "end_char": 120, "advantage": -0.8}]`, or `"token_advantages": [...]`). Nested `{"task_id": "t1", "messages": [...], "samples": [...]}` format is also supported.
 
-> **Inkling-2-Mini default RSI mode:** On Inkling-2-Mini, `tsuki dream` and `tsuki sleep` enable all **108 low-VRAM targets** by default (`wo_ud`, `gate_attn`, 24 `mlp.gate` MoE routers, and 36 Loop Core `controllers.mlp.{down,gain,forget}` matrices; `+688 MiB` peak extra VRAM, 0% serving slowdown) with gentle high-volume defaults (`--step-scale 0.45`, `--ridge-mult 0.75`, `--max-block-share 0.45`, `--max-can-kl 0.0010`). Pass `--no-rsi-targets` for the faster 48-target baseline.
+> **Inkling-2-Mini default RSI mode (unofficial, experimental):** On Inkling-2-Mini, `tsuki dream` and `tsuki sleep` enable all **108 low-VRAM targets** by default (`wo_ud`, `gate_attn`, 24 `mlp.gate` MoE routers, and 36 Loop Core `controllers.mlp.{down,gain,forget}` matrices; `+688 MiB` peak extra VRAM, 0% serving slowdown) with gentle high-volume defaults (`--step-scale 0.45`, `--ridge-mult 0.75`, `--max-block-share 0.45`, `--max-can-kl 0.0010`). Pass `--no-rsi-targets` for the faster 48-target baseline.
 
 Run a single-pass full-40L closed-form dream directly on your file:
 

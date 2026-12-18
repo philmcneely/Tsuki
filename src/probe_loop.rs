@@ -752,7 +752,7 @@ pub fn run_probe_loop(args: &ProbeLoopArgs) -> Result<(), Box<dyn std::error::Er
                     | TargetRole::CtrlMlpForget
                     | TargetRole::Qwen4AttnOut
                     | TargetRole::Qwen4SharedDown
-                    | TargetRole::Qwen4AttnValue => unreachable!(),
+                    | TargetRole::Qwen4AttnValue | TargetRole::Qwen4AttnPre | TargetRole::QueryUd => unreachable!(),
                 };
                 let bn = l2_norm(&b);
                 if bn > 1e-8 && w_norm > 1e-8 {
